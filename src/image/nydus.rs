@@ -303,6 +303,15 @@ impl NydusImage {
             ino
         }
     }
+
+    #[cfg(target_os = "linux")]
+    fn to_fuse_ino(&self, ino: u64) -> u64 {
+        if ino == self.root_ino() {
+            ROOT_ID
+        } else {
+            ino
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -489,14 +498,8 @@ impl NydusImage {
     #[cfg(target_os = "linux")]
     fn get_inode_entry(&self, inode: &dyn RafsInode) -> Entry {
         let mut entry = inode.get_entry();
-        let ino = inode.ino();
-        if ino == self.root_ino() {
-            entry.inode = ROOT_ID;
-            entry.attr.st_ino = ROOT_ID;
-        } else {
-            entry.inode = ino;
-            entry.attr.st_ino = ino;
-        }
+        entry.inode = self.to_fuse_ino(inode.ino());
+        entry.attr.st_ino = entry.inode;
         if !self.sb.meta.explicit_uidgid() {
             entry.attr.st_uid = self.i_uid;
             entry.attr.st_gid = self.i_gid;
@@ -516,9 +519,7 @@ impl NydusImage {
         let rafs_ino = self.to_rafs_ino(ino);
         let inode = self.sb.get_inode(rafs_ino, false)?;
         let mut attr = inode.get_attr();
-        if rafs_ino == self.root_ino() {
-            attr.ino = ROOT_ID;
-        }
+        attr.ino = self.to_fuse_ino(rafs_ino);
         if !self.sb.meta.explicit_uidgid() {
             attr.uid = self.i_uid;
             attr.gid = self.i_gid;
@@ -548,7 +549,7 @@ impl NydusImage {
         }
 
         let mut handler = |_inode, name: OsString, ino, offset| match add_entry(DirEntry {
-            ino,
+            ino: self.to_fuse_ino(ino),
             offset,
             type_: 0,
             name: name.as_os_str().as_bytes(),
@@ -874,7 +875,7 @@ impl fuse_backend_rs::api::filesystem::FileSystem for NydusImage {
         add_entry: &mut dyn FnMut(DirEntry, Entry) -> io::Result<usize>,
     ) -> io::Result<()> {
         self.do_readdir(inode, size, offset, &mut |dir_entry| {
-            let inode = self.sb.get_inode(dir_entry.ino, false)?;
+            let inode = self.sb.get_inode(self.to_rafs_ino(dir_entry.ino), false)?;
             add_entry(dir_entry, self.get_inode_entry(inode.as_ref()))
         })
     }

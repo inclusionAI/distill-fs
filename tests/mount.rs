@@ -319,6 +319,49 @@ fn read_range(image: &NydusImage, offset: u64, len: u32, limit: usize) -> io::Re
 
 #[test]
 #[ignore = "requires nydus-image v2.4.0"]
+fn nydus_directory_entries_match_lookup_and_getattr() -> io::Result<()> {
+    use fuse_backend_rs::abi::fuse_abi::ROOT_ID;
+    use std::collections::BTreeMap;
+    use std::ffi::CString;
+
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    for version in ["5", "6"] {
+        let temp = tempfile::tempdir()?;
+        fs::create_dir_all(temp.path().join("source/subdir"))?;
+        let (boot, cfg) = build_nydus_fixture(&tool, &temp, b"hello", &["--fs-version", version]);
+        let image = NydusImage::new(boot, cfg, "", None, None).unwrap();
+        let ctx = Context::new();
+        let child = image.lookup(&ctx, ROOT_ID, c"subdir")?.inode;
+        assert_ne!(child, ROOT_ID);
+        for dir in [ROOT_ID, child] {
+            let mut entries = BTreeMap::new();
+            image.readdir(&ctx, dir, 0, 4096, 0, &mut |entry| {
+                let name = CString::new(entry.name).unwrap();
+                let lookup = image.lookup(&ctx, dir, &name)?;
+                let (attr, _) = image.getattr(&ctx, lookup.inode, None)?;
+                assert_eq!(entry.ino, lookup.inode, "v{version} lookup {name:?}");
+                assert_eq!(entry.ino, attr.st_ino, "v{version} getattr {name:?}");
+                entries.insert(entry.name.to_vec(), entry.ino);
+                Ok(1)
+            })?;
+            assert_eq!(entries.get(b".".as_slice()), Some(&dir));
+            assert_eq!(entries.get(b"..".as_slice()), Some(&ROOT_ID));
+
+            let mut plus = BTreeMap::new();
+            image.readdirplus(&ctx, dir, 0, 4096, 0, &mut |dirent, entry| {
+                assert_eq!(dirent.ino, entry.inode);
+                assert_eq!(dirent.ino, entry.attr.st_ino);
+                plus.insert(dirent.name.to_vec(), dirent.ino);
+                Ok(1)
+            })?;
+            assert_eq!(plus, entries);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
 fn v6_shared_chunks_require_verified_plaintext() {
     let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
     let root = tempfile::tempdir().unwrap();
