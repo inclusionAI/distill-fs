@@ -18,7 +18,7 @@ RAFS images. The current implementation combines:
   Nydus `BackendConfigV2` JSON file. Despite the flag name, this path is not
   OSS-only. With the current build features it can use OSS, S3, registry, and
   HTTP-proxy backends exposed by `nydus-storage`.
-- `--src nydus` mounts a Nydus RAFS v5 filesystem from a bootstrap plus backend
+- `--src nydus` mounts a native Nydus RAFS v5 or v6 filesystem from a bootstrap plus backend
   config.
 - Optional dedup uses:
   - `ChunkDB`: global content-addressed chunk storage
@@ -48,15 +48,17 @@ RAFS images. The current implementation combines:
   byte-for-byte.
 - In Nydus mode, `--name` is still required by the CLI parser, but it is not
   used by the mounted filesystem.
-- In Nydus mode, `--cache-dir` is optional. If set, blob payloads are cached on
-  disk and wrapped in the same cache/dedup stack. If omitted, blob ranges are
-  fetched directly from the backend, while decompressed chunks can still be
-  served from and stored into `ChunkDB` when dedup is enabled.
-- The current Nydus read path supports RAFS v5. RAFS v6 images are rejected
-  with an unsupported-operation error until the read path is moved to Nydus'
-  `BlobDevice` flow.
-- The current Nydus read path does not support encrypted chunks or batched
-  chunks.
+- RAFS v5 can use `--cache-dir` to cache blob ranges on disk or fetch ranges
+  directly from the backend. Its reader supports conventional unencrypted chunks.
+- Native RAFS v6 uses the Nydus blob device and a writable filecache. With
+  `--cache-dir`, mounts reuse the `rafs-v6/` subdirectory. With no directory,
+  each mount creates a temporary filecache and removes it on graceful shutdown.
+  Native digest-named blobs and batched chunks are supported. Encryption,
+  tarfs/ZRan, separate metadata and external blobs are unsupported.
+- With dedup enabled, v6 shares plaintext across images only for blobs whose
+  bootstrap authenticates the inline chunk-digest table through its blob ToC.
+  It verifies each complete logical chunk before serving a shared hit or adding
+  a new entry. Other v6 blobs use only their blob-specific filecache.
 - `gc-chunk --dry-run` only skips deletion. It does not print a deletion plan.
 
 ## Build
@@ -100,7 +102,7 @@ docker build --platform linux/arm64 -f ci/release.Dockerfile \
 
 Use a clean source checkout for release builds. `manifest.json` records the package version, source commit, musl target, and binary SHA-256. The Docker build checks the ELF for a dynamic interpreter and shared dependencies, then runs the executable in an empty chroot. The test target runs the default test suite against the musl release build; ignored FUSE tests need an explicitly privileged test environment. The pinned build image and `Cargo.lock` fix the toolchain and Rust dependency graph; Alpine build packages are resolved when the build runs, so independently rebuilding a tag is not a byte-for-byte reproducibility guarantee.
 
-The `CI` workflow builds and tests pull requests, `main`, manual runs, and version tags, including real raw and RAFS v5 FUSE mount tests using the checksum-pinned Nydus v2.4.0 tool. Non-tag runs upload reviewable Actions artifacts without publishing a release. Pushing a feature branch alone does not trigger the workflow; opening or updating a pull request does. Manual dispatch becomes available once the workflow file exists on the default branch: use Actions → CI → Run workflow, or `gh workflow run release.yml --repo inclusionAI/distill-fs --ref main`. To publish, update the package version and lockfile, merge to `main`, and push a matching `vX.Y.Z` tag (or `vX.Y.Z-rc.N` for a prerelease). The workflow rejects version mismatches and tags outside `main`, then publishes both tested archives without rebuilding in the release job. Existing release assets are never overwritten. Review changes before pushing a release tag.
+The `CI` workflow builds and tests pull requests, `main`, manual runs, and version tags, including real raw, RAFS v5 and RAFS v6 FUSE mount tests using the checksum-pinned Nydus v2.4.0 tool. Non-tag runs upload reviewable Actions artifacts without publishing a release. Pushing a feature branch alone does not trigger the workflow; opening or updating a pull request does. Manual dispatch becomes available once the workflow file exists on the default branch: use Actions → CI → Run workflow, or `gh workflow run release.yml --repo inclusionAI/distill-fs --ref main`. To publish, update the package version and lockfile, merge to `main`, and push a matching `vX.Y.Z` tag (or `vX.Y.Z-rc.N` for a prerelease). The workflow rejects version mismatches and tags outside `main`, then publishes both tested archives without rebuilding in the release job. Existing release assets are never overwritten. Review changes before pushing a release tag.
 
 AKernel selects the architecture-specific archive through its own `builder/distill-fs-versions.env` and `builder/scripts/install-distill-fs.sh`. Publish the distill-fs release first, verify its checksums, and update the AKernel pins. No sandboxd pipeline or gitlink change is required. The distill-fs submodule in AKernel is optional source reference and is no longer a build input.
 
@@ -365,6 +367,8 @@ If the database has no access records yet, the access-time fields may be
 
 ### Nydus images
 
+For RAFS v5:
+
 1. Resolve inodes from the RAFS bootstrap.
 2. For each file chunk, compute the expected checksum from RAFS metadata.
 3. Try `ChunkDB` first.
@@ -373,7 +377,10 @@ If the database has no access records yet, the access-time fields may be
 5. Return the requested slice to FUSE and enqueue the full uncompressed chunk
    for background storage in `ChunkDB`.
 
-The fixed chunk size used by the dedup/cache stack is 4 MiB.
+For RAFS v6, the Nydus blob device resolves each requested range across
+logical chunks and data blobs. It handles filecache I/O and decompression.
+Shared ChunkDB entries use the digest algorithm and logical chunk boundaries
+of each eligible blob. Raw-image dedup uses fixed 4 MiB chunks.
 
 ## Backend Configuration
 
@@ -423,12 +430,12 @@ Run the raw-image mount test:
 cargo test --locked --test mount raw_mount_reads_file -- --ignored
 ```
 
-The Nydus mount test also requires a `nydus-image` v2.4.0 binary. It builds a
-minimal RAFS v5 image against the local filesystem backend before mounting it:
+The Nydus tests use `nydus-image` v2.4.0 to build local RAFS v5 and v6
+fixtures for direct reads, cache validation and real FUSE mounts.
 
 ```bash
 DISTILL_FS_NYDUS_IMAGE=/path/to/nydus-image \
-  cargo test --locked --test mount nydus_mount_reads_file -- --ignored
+  cargo test --locked --test mount -- --ignored
 ```
 
 These tests create all images, mountpoints, caches, and backend configuration

@@ -36,8 +36,8 @@
   an explicit database number.
 - Privileged FUSE tests are ignored by default. See `README.md` for their
   prerequisites and explicit commands.
-- Nydus privileged tests build RAFS v5 images; RAFS v6 is intentionally
-  rejected until the read path is moved to Nydus' `BlobDevice` flow.
+- Nydus tests use the pinned v2.4.0 builder for RAFS v5 and native v6.
+  Exercise the v6 blob device, filecache and authenticated ChunkDB paths.
 
 ## Commit & Pull Request Guidelines
 - Commit messages in history are short, imperative, and capitalized (e.g., “Add support for …”).

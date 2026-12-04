@@ -61,6 +61,10 @@ mod imp {
         }
     }
 
+    pub(crate) fn mount_signals() -> Trap {
+        Trap::trap(&[Signal::SIGTERM, Signal::SIGINT])
+    }
+
     pub fn mount_fs<T>(fs: T, mountpoint: &str, worker_num: u32) -> anyhow::Result<()>
     where
         T: fuse_backend_rs::api::filesystem::FileSystem + Send + Sync + 'static,
@@ -69,19 +73,30 @@ mod imp {
         let mut session = FuseSession::new(path_buf.as_path(), "distill_fs", "distill_fs", true)?;
         session.set_allow_other(true);
         session.mount()?;
-        let mut trap = Trap::trap(&[Signal::SIGTERM, Signal::SIGINT]);
-        let fuse_server = Arc::new(FuseServer::new(fs));
-
-        for _ in 0..worker_num {
-            let worker = Worker::new(&session, fuse_server.clone())?;
-            std::thread::spawn(move || {
-                if let Err(e) = worker.run() {
-                    error!(err = debug(e), "fuse worker exited");
-                }
-            });
+        let trap = mount_signals();
+        let server = Arc::new(FuseServer::new(fs));
+        let workers = (0..worker_num)
+            .map(|_| Worker::new(&session, server.clone()))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let handles: Vec<_> = workers
+            .into_iter()
+            .map(|worker| std::thread::spawn(move || worker.run()))
+            .collect();
+        while !handles.iter().all(|h| h.is_finished()) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            if trap.wait(deadline).is_some() {
+                info!(mnt = display(mountpoint), "Unmounting filesystem");
+                session.wake()?;
+                break;
+            }
         }
-        if trap.next().is_some() {
-            info!(mnt = display(mountpoint), "Umount fs.");
+        for handle in handles {
+            if let Err(e) = handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("FUSE worker panicked"))?
+            {
+                error!(err = debug(e), "FUSE worker exited");
+            }
         }
         Ok(())
     }
@@ -99,3 +114,6 @@ mod imp {
 }
 
 pub use imp::mount_fs;
+
+#[cfg(target_os = "linux")]
+pub(crate) use imp::mount_signals;
