@@ -13,6 +13,9 @@
 // limitations under the License.
 
 #[cfg(target_os = "linux")]
+#[cfg(target_os = "linux")]
+mod v6;
+
 use crate::backend::cache::Cache;
 #[cfg(target_os = "linux")]
 use crate::backend::cache_write_budget::{CacheWriteBudget, CacheWritePermit};
@@ -147,19 +150,29 @@ impl ChunkStoreWorker {
     }
 }
 
+enum NydusReader {
+    V5(V5Reader),
+    #[cfg(target_os = "linux")]
+    V6(v6::V6Reader),
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct V5Reader {
+    blobs: HashMap<u32, Arc<BlobInfo>>,
+    readers: Mutex<HashMap<String, Arc<dyn Backend>>>,
+    backend: GeneralBackend,
+    dedup_db: Option<(Arc<ChunkDB>, Arc<IndexDB>)>,
+    local_chunk_client: Option<Arc<LocalChunkClient>>,
+    cache_dir: String,
+}
+
 pub struct NydusImage {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     sb: Arc<RafsSuper>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    blobs: HashMap<u32, Arc<BlobInfo>>,
+    reader: NydusReader,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    readers: Mutex<HashMap<String, Arc<dyn Backend>>>,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    backend: Arc<GeneralBackend>,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    dedup_db: Option<(Arc<ChunkDB>, Arc<IndexDB>)>,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    local_chunk_client: Option<Arc<LocalChunkClient>>,
+    chunk_db: Option<Arc<ChunkDB>>,
     #[cfg(target_os = "linux")]
     store_budget: Option<CacheWriteBudget>,
     #[cfg(target_os = "linux")]
@@ -170,8 +183,6 @@ pub struct NydusImage {
     store_dropped_count: AtomicU64,
     #[cfg(target_os = "linux")]
     store_warn_limiter: RateLimitedLog,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    cache_dir: String,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     i_uid: u32,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -193,26 +204,42 @@ impl NydusImage {
         if !backend_cfg.as_ref().is_file() {
             return Err(io::Error::new(ErrorKind::InvalidInput, "invalid backend cfg").into());
         }
+        let backend = GeneralBackend::load_config(backend_cfg)?;
         let mut config = ConfigV2::default();
         config.internal.blob_accessible.store(true, Relaxed);
+        config.backend = Some(backend.clone());
         let t = std::time::Instant::now();
-        let backend = Arc::new(GeneralBackend::new(backend_cfg)?);
-        info!("GeneralBackend::new took {:?}", t.elapsed());
-        config.backend = Some(backend.backend_config().clone());
-        let t = std::time::Instant::now();
-        let (sb, _reader) = RafsSuper::load_from_file(bootstrap, Arc::new(config), false)?;
+        let (sb, _reader) = RafsSuper::load_from_file(bootstrap, Arc::new(config.clone()), false)?;
         info!("RafsSuper::load_from_file took {:?}", t.elapsed());
-        if sb.meta.is_v6() {
-            return Err(io::Error::new(
-                ErrorKind::Unsupported,
-                "RAFS v6 is not supported by distill-fs yet; build RAFS v5 images",
-            )
-            .into());
-        }
-        let mut blobs = HashMap::new();
-        for blob in sb.superblock.get_blob_infos() {
-            blobs.insert(blob.blob_index(), blob);
-        }
+        let chunk_db = dedup_db.as_ref().map(|(db, _)| db.clone());
+        let reader = if sb.meta.is_v6() {
+            #[cfg(target_os = "linux")]
+            {
+                NydusReader::V6(v6::V6Reader::new(&sb, config, cache_dir)?)
+            }
+            #[cfg(not(target_os = "linux"))]
+            return Err(io::Error::new(ErrorKind::Unsupported, "RAFS v6 requires Linux").into());
+        } else {
+            let blobs = sb
+                .superblock
+                .get_blob_infos()
+                .into_iter()
+                .map(|blob| (blob.blob_index(), blob))
+                .collect();
+            NydusReader::V5(V5Reader {
+                blobs,
+                readers: Mutex::new(HashMap::new()),
+                backend: GeneralBackend::from_config(backend)?,
+                cache_dir: cache_dir.to_owned(),
+                dedup_db,
+                local_chunk_client,
+            })
+        };
+        #[cfg(target_os = "linux")]
+        let chunk_db = chunk_db.filter(|_| match &reader {
+            NydusReader::V5(_) => true,
+            NydusReader::V6(v6) => v6.supports_chunk_db(),
+        });
         let i_time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -221,38 +248,31 @@ impl NydusImage {
         let i_gid = unsafe { libc::getegid() } as u32;
 
         #[cfg(target_os = "linux")]
-        let store_budget =
-            dedup_db.as_ref().and_then(|(chunk_db, _)| {
-                match CacheWriteBudget::new(
-                    chunk_db.path(),
-                    CACHE_WRITE_SLOTS,
-                    CACHE_WRITE_SLOT_BYTES,
-                ) {
-                    Ok(budget) => Some(budget),
-                    Err(e) => {
-                        warn!(err = debug(e), "Chunk backfill budget unavailable.");
-                        None
-                    }
+        let store_budget = chunk_db.as_ref().and_then(|chunk_db| {
+            match CacheWriteBudget::new(chunk_db.path(), CACHE_WRITE_SLOTS, CACHE_WRITE_SLOT_BYTES)
+            {
+                Ok(budget) => Some(budget),
+                Err(e) => {
+                    warn!(err = debug(e), "Chunk backfill budget unavailable.");
+                    None
                 }
-            });
+            }
+        });
         #[cfg(target_os = "linux")]
-        let (store_tx, store_worker) =
-            if let (Some((chunk_db, _)), Some(_)) = (&dedup_db, &store_budget) {
-                let (tx, rx) = mpsc::sync_channel(CHUNK_STORE_REQ_BUF_SIZE);
-                let worker = ChunkStoreWorker::new(chunk_db.clone(), rx);
-                let handle = thread::spawn(move || worker.run());
-                (Some(tx), Mutex::new(Some(handle)))
-            } else {
-                (None, Mutex::new(None))
-            };
+        let (store_tx, store_worker) = if let (Some(chunk_db), Some(_)) = (&chunk_db, &store_budget)
+        {
+            let (tx, rx) = mpsc::sync_channel(CHUNK_STORE_REQ_BUF_SIZE);
+            let worker = ChunkStoreWorker::new(chunk_db.clone(), rx);
+            let handle = thread::spawn(move || worker.run());
+            (Some(tx), Mutex::new(Some(handle)))
+        } else {
+            (None, Mutex::new(None))
+        };
 
         Ok(Self {
             sb: Arc::new(sb),
-            blobs,
-            readers: Mutex::new(HashMap::new()),
-            backend,
-            dedup_db,
-            local_chunk_client,
+            reader,
+            chunk_db,
             #[cfg(target_os = "linux")]
             store_budget,
             #[cfg(target_os = "linux")]
@@ -263,7 +283,6 @@ impl NydusImage {
             store_dropped_count: AtomicU64::new(0),
             #[cfg(target_os = "linux")]
             store_warn_limiter: RateLimitedLog::new(5),
-            cache_dir: cache_dir.to_string(),
             i_uid,
             i_gid,
             i_time,
@@ -285,6 +304,26 @@ impl NydusImage {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn to_fuse_ino(&self, ino: u64) -> u64 {
+        if ino == self.root_ino() {
+            ROOT_ID
+        } else {
+            ino
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn chunk_checksum(chunk: &dyn BlobChunkInfo, blob: &BlobInfo) -> io::Result<CheckSum> {
+    let method = match blob.digester() {
+        DigestAlgorithm::Blake3 => CheckSumMethod::Blake3,
+        DigestAlgorithm::Sha256 => CheckSumMethod::Sha256,
+    };
+    CheckSum::new(chunk.chunk_id().as_ref(), method)
+}
+
+impl V5Reader {
     #[cfg(target_os = "linux")]
     fn get_blob(&self, index: u32) -> io::Result<Arc<BlobInfo>> {
         self.blobs
@@ -332,19 +371,6 @@ impl NydusImage {
             readers.insert(blob_id, final_reader.clone());
             Ok(final_reader)
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn checksum_from_chunk(
-        &self,
-        chunk: &dyn BlobChunkInfo,
-        blob: &BlobInfo,
-    ) -> io::Result<CheckSum> {
-        let method = match blob.digester() {
-            DigestAlgorithm::Blake3 => CheckSumMethod::Blake3,
-            DigestAlgorithm::Sha256 => CheckSumMethod::Sha256,
-        };
-        CheckSum::new(chunk.chunk_id().as_ref(), method)
     }
 
     #[cfg(target_os = "linux")]
@@ -413,7 +439,9 @@ impl NydusImage {
         }
         Ok(data)
     }
+}
 
+impl NydusImage {
     #[cfg(target_os = "linux")]
     fn store_chunk_bg(&self, cs: CheckSum, data: Vec<u8>) {
         let (Some(tx), Some(budget)) = (&self.store_tx, &self.store_budget) else {
@@ -453,7 +481,7 @@ impl NydusImage {
         len: usize,
         w: &mut dyn ZeroCopyWriter,
     ) -> io::Result<Option<usize>> {
-        if let Some((chunk_db, _)) = &self.dedup_db {
+        if let Some(chunk_db) = &self.chunk_db {
             match chunk_db.with_chunk_range(cs, start, len, |slice| w.write(slice)) {
                 Ok(Some(n)) => Ok(Some(n)),
                 Ok(None) => Ok(None),
@@ -470,14 +498,8 @@ impl NydusImage {
     #[cfg(target_os = "linux")]
     fn get_inode_entry(&self, inode: &dyn RafsInode) -> Entry {
         let mut entry = inode.get_entry();
-        let ino = inode.ino();
-        if ino == self.root_ino() {
-            entry.inode = ROOT_ID;
-            entry.attr.st_ino = ROOT_ID;
-        } else {
-            entry.inode = ino;
-            entry.attr.st_ino = ino;
-        }
+        entry.inode = self.to_fuse_ino(inode.ino());
+        entry.attr.st_ino = entry.inode;
         if !self.sb.meta.explicit_uidgid() {
             entry.attr.st_uid = self.i_uid;
             entry.attr.st_gid = self.i_gid;
@@ -495,11 +517,9 @@ impl NydusImage {
     #[cfg(target_os = "linux")]
     fn get_inode_attr(&self, ino: u64) -> io::Result<Attr> {
         let rafs_ino = self.to_rafs_ino(ino);
-        let inode = self.sb.get_extended_inode(rafs_ino, false)?;
+        let inode = self.sb.get_inode(rafs_ino, false)?;
         let mut attr = inode.get_attr();
-        if rafs_ino == self.root_ino() {
-            attr.ino = ROOT_ID;
-        }
+        attr.ino = self.to_fuse_ino(rafs_ino);
         if !self.sb.meta.explicit_uidgid() {
             attr.uid = self.i_uid;
             attr.gid = self.i_gid;
@@ -529,7 +549,7 @@ impl NydusImage {
         }
 
         let mut handler = |_inode, name: OsString, ino, offset| match add_entry(DirEntry {
-            ino,
+            ino: self.to_fuse_ino(ino),
             offset,
             type_: 0,
             name: name.as_os_str().as_bytes(),
@@ -567,6 +587,7 @@ impl NydusImage {
     #[cfg(target_os = "linux")]
     fn read_chunk_into_writer(
         &self,
+        reader: &V5Reader,
         inode: &dyn RafsInodeExt,
         chunk_idx: u64,
         offset: u64,
@@ -576,7 +597,7 @@ impl NydusImage {
         w: &mut dyn ZeroCopyWriter,
     ) -> io::Result<()> {
         let chunk_info = inode.get_chunk_info(chunk_idx as u32)?;
-        let blob = self.get_blob(chunk_info.blob_index())?;
+        let blob = reader.get_blob(chunk_info.blob_index())?;
         let chunk_base = chunk_idx * chunk_size;
         let chunk_offset = if offset > chunk_base {
             (offset - chunk_base) as usize
@@ -591,7 +612,7 @@ impl NydusImage {
             ));
         }
         let wanted = (*remaining).min(chunk_uncompressed - chunk_offset);
-        let cs = self.checksum_from_chunk(chunk_info.as_ref(), &blob)?;
+        let cs = chunk_checksum(chunk_info.as_ref(), &blob)?;
 
         if let Some(n) = self.read_from_chunkdb(&cs, chunk_offset, wanted, w)? {
             *total += n;
@@ -599,7 +620,7 @@ impl NydusImage {
             return Ok(());
         }
 
-        let data = self
+        let data = reader
             .read_chunk_data(chunk_info.as_ref(), &blob)
             .inspect_err(|e| {
                 error!(err = debug(e), "Failed to read chunk data.");
@@ -709,7 +730,16 @@ impl fuse_backend_rs::api::filesystem::FileSystem for NydusImage {
     ) -> io::Result<usize> {
         let begin = Instant::now();
         let result = (|| -> io::Result<usize> {
-            let inode = self.sb.get_extended_inode(self.to_rafs_ino(ino), false)?;
+            let ino = self.to_rafs_ino(ino);
+            let reader = match &self.reader {
+                NydusReader::V6(v6) => {
+                    let inode = self.sb.get_inode(ino, false)?;
+                    let len = self.check_read_range(inode.as_ref(), size, offset)?;
+                    return v6.read(self, inode.as_ref(), w, offset, len as usize);
+                }
+                NydusReader::V5(v5) => v5,
+            };
+            let inode = self.sb.get_extended_inode(ino, false)?;
             let read_size = self.check_read_range(inode.as_inode(), size, offset)?;
             if read_size == 0 {
                 return Ok(0);
@@ -721,6 +751,7 @@ impl fuse_backend_rs::api::filesystem::FileSystem for NydusImage {
             let mut remaining = read_size as usize;
             for chunk_idx in start_chunk..=end_chunk {
                 self.read_chunk_into_writer(
+                    reader,
                     inode.as_ref(),
                     chunk_idx,
                     offset,
@@ -844,7 +875,7 @@ impl fuse_backend_rs::api::filesystem::FileSystem for NydusImage {
         add_entry: &mut dyn FnMut(DirEntry, Entry) -> io::Result<usize>,
     ) -> io::Result<()> {
         self.do_readdir(inode, size, offset, &mut |dir_entry| {
-            let inode = self.sb.get_inode(dir_entry.ino, false)?;
+            let inode = self.sb.get_inode(self.to_rafs_ino(dir_entry.ino), false)?;
             add_entry(dir_entry, self.get_inode_entry(inode.as_ref()))
         })
     }

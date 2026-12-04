@@ -453,6 +453,10 @@ pub fn run() -> anyhow::Result<()> {
             if fs_opts.daemon {
                 Daemonize::new().pid_file(&fs_opts.pid_file).start()?;
             }
+            // FUSE, storage and metrics threads must inherit the mask so mount_fs
+            // can wait for termination and drain the filesystem before exit.
+            #[cfg(target_os = "linux")]
+            let _signals = crate::fs::mount_signals();
             init_logging(log_level, &fs_opts.log_file)?;
             let src = fs_opts.src.as_str();
             let t = Instant::now();

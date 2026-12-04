@@ -69,6 +69,10 @@ pub struct GeneralBackend {
 
 impl GeneralBackend {
     pub fn new<P: AsRef<Path>>(cfg_path: P) -> io::Result<Self> {
+        Self::from_config(Self::load_config(cfg_path)?)
+    }
+
+    pub(crate) fn load_config(cfg_path: impl AsRef<Path>) -> io::Result<BackendConfigV2> {
         let file = File::open(cfg_path)?;
         let cfg: BackendConfigV2 = serde_json::from_reader(file).map_err(new_std_io_error)?;
         if !cfg.validate() {
@@ -77,6 +81,10 @@ impl GeneralBackend {
                 "Invalid backend config",
             ));
         }
+        Ok(cfg)
+    }
+
+    pub(crate) fn from_config(cfg: BackendConfigV2) -> io::Result<Self> {
         let backend = BlobFactory::new_backend(&cfg, "distill_fs").map_err(new_std_io_error)?;
         Ok(Self {
             backend_cfg: cfg,
