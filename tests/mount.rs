@@ -17,7 +17,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -110,6 +110,32 @@ impl MountGuard {
             thread::sleep(Duration::from_millis(50));
         }
     }
+    fn unmount(&self) -> bool {
+        let mountpoint = self.mountpoint.to_str().unwrap();
+        [
+            ("fusermount3", vec!["-u", mountpoint]),
+            ("fusermount", vec!["-u", mountpoint]),
+            ("umount", vec![mountpoint]),
+        ]
+        .into_iter()
+        .any(|(program, args)| {
+            Command::new(program)
+                .args(args)
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+    }
+
+    fn wait_for_exit(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "mount did not exit");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 impl Drop for MountGuard {
@@ -123,21 +149,7 @@ impl Drop for MountGuard {
         {
             return;
         }
-        let mountpoint = self.mountpoint.to_str().unwrap();
-        let unmounted = [
-            ("fusermount3", vec!["-u", mountpoint]),
-            ("fusermount", vec!["-u", mountpoint]),
-            ("umount", vec![mountpoint]),
-        ]
-        .into_iter()
-        .any(|(program, args)| {
-            Command::new(program)
-                .args(args)
-                .status()
-                .is_ok_and(|status| status.success())
-        });
-
-        if !unmounted {
+        if !self.unmount() {
             eprintln!("warning: failed to unmount {}", self.mountpoint.display());
         }
         let _ = self.child.kill();
@@ -171,6 +183,9 @@ fn raw_mount_reads_file() {
         &mountpoint,
     );
     mount.wait_for_file(&mountpoint.join("rootfs.raw"), expected);
+    assert!(mount.unmount(), "external unmount failed");
+    fs::remove_dir(&mountpoint).unwrap();
+    assert!(mount.wait_for_exit().success());
 }
 
 fn build_nydus_fixture(
@@ -548,15 +563,7 @@ fn v6_mount_releases_temporary_filecache() {
         .status()
         .unwrap()
         .success());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while mount.child.try_wait().unwrap().is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "mount did not terminate gracefully"
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
-    assert!(mount.child.wait().unwrap().success());
+    assert!(mount.wait_for_exit().success());
     assert_eq!(temporary_caches(), 0);
 }
 
