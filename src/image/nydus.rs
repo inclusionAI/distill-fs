@@ -459,11 +459,12 @@ impl V5Reader {
 
 impl NydusImage {
     #[cfg(target_os = "linux")]
-    fn store_chunk_bg(&self, cs: CheckSum, data: Arc<Vec<u8>>) {
+    fn store_chunk_bg(&self, cs: CheckSum, data: Arc<Vec<u8>>, reserved: Option<CacheWritePermit>) {
         let (Some(tx), Some(budget)) = (&self.store_tx, &self.store_budget) else {
             return;
         };
-        let message = if let Some(permit) = budget.try_reserve(data.capacity()) {
+        let message = if let Some(permit) = reserved.or_else(|| budget.try_reserve(data.capacity()))
+        {
             let req = ChunkStoreRequest {
                 checksum: cs,
                 data,
@@ -657,7 +658,7 @@ impl NydusImage {
         *total += n;
         *remaining -= n;
         if data.len() == chunk_uncompressed {
-            self.store_chunk_bg(cs, Arc::new(data));
+            self.store_chunk_bg(cs, Arc::new(data), None);
         }
         Ok(())
     }
