@@ -59,6 +59,12 @@ RAFS images. The current implementation combines:
   bootstrap authenticates the inline chunk-digest table through its blob ToC.
   It verifies each complete logical chunk before serving a shared hit or adding
   a new entry. Other v6 blobs use only their blob-specific filecache.
+- On Nydus shutdown, the CLI joins the FUSE workers, signals cancellation
+  of pending cache updates and detaches the backfill and ChunkDB writer
+  threads without waiting for them. If the mount exits immediately after
+  a read, a chunk may remain uncached and need to be fetched again on a
+  later read. Library callers still wait for backfill when dropping a
+  `NydusImage`.
 - `gc-chunk --dry-run` only skips deletion. It does not print a deletion plan.
 
 ## Build
