@@ -325,12 +325,18 @@ impl V6Reader {
         whole: u32,
     ) -> io::Result<Arc<Vec<u8>>> {
         let mut data = vec![0; whole as usize];
-        // Use ChunkDB as the data cache on a shared miss. Keep existing
-        // filecache hits and batch decoding on the native device path.
-        if image.store_budget.is_some()
-            && !cache.is_batch()
-            && !cache.get_chunk_map().is_ready(&desc.chunkinfo)?
-        {
+        // Bypass the blob filecache only if we have room for backfill.
+        // Under pressure, let Nydus cache the read and try the queue again
+        // after I/O. Keep existing filecache hits and batches on the device.
+        let reserved = match &image.store_budget {
+            Some(budget)
+                if !cache.is_batch() && !cache.get_chunk_map().is_ready(&desc.chunkinfo)? =>
+            {
+                budget.try_reserve(data.capacity())
+            }
+            _ => None,
+        };
+        if reserved.is_some() {
             cache.read_chunk_from_backend(&desc.chunkinfo, &mut data)?;
         } else {
             let mut full = desc.clone();
@@ -358,7 +364,7 @@ impl V6Reader {
             ));
         }
         let data = Arc::new(data);
-        image.store_chunk_bg(checksum, data.clone());
+        image.store_chunk_bg(checksum, data.clone(), reserved);
         Ok(data)
     }
 }

@@ -383,7 +383,8 @@ For blobs with authenticated digests, concurrent reads can share a verified
 logical chunk. Each mount retains up to 16 recent chunks (8 MiB total).
 With dedup enabled, an ordinary cold miss reads directly into the buffer
 queued for ChunkDB backfill, avoiding a second copy in the blob filecache.
-Existing filecache hits and batched chunks still use the Nydus blob device.
+Existing filecache hits, batched chunks and reads without a backfill
+reservation still use the Nydus blob device.
 A shared hit is verified against the blob's digest before returning a range.
 Verification is reusable only within the same LMDB snapshot. No read
 transaction is held between requests.
