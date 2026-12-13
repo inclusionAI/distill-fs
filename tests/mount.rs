@@ -450,6 +450,56 @@ fn v6_shared_chunks_require_verified_plaintext() {
 
 #[test]
 #[ignore = "requires nydus-image v2.4.0"]
+fn v6_concurrent_ranges_survive_eviction_and_reopen() {
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let chunk = 65536;
+    let data: Vec<_> = (0..(20 * chunk + 357))
+        .map(|i| (i / chunk + i % 251) as u8)
+        .collect();
+    let (boot, cfg) = build_nydus_fixture(
+        &tool,
+        &root,
+        &data,
+        &[
+            "--fs-version",
+            "6",
+            "--features",
+            "blob-toc",
+            "--compressor",
+            "zstd",
+            "--chunk-size",
+            "0x10000",
+        ],
+    );
+    fs::create_dir(root.path().join("chunks")).unwrap();
+    fs::create_dir(root.path().join("index")).unwrap();
+    let db = Arc::new(ChunkDB::new(root.path().join("chunks")).unwrap());
+    let index = Arc::new(IndexDB::open(root.path().join("index")).unwrap());
+    for _ in 0..2 {
+        let image =
+            NydusImage::new(&boot, &cfg, "", Some((db.clone(), index.clone())), None).unwrap();
+        thread::scope(|scope| {
+            for i in 0..4 {
+                let image = &image;
+                let data = &data;
+                scope.spawn(move || {
+                    for n in (1..=20).chain([1]) {
+                        let offset = n * chunk - 257 + i;
+                        let end = (offset + 1024).min(data.len());
+                        assert_eq!(
+                            read_range(image, offset as u64, 1024, usize::MAX).unwrap(),
+                            &data[offset..end]
+                        );
+                    }
+                });
+            }
+        });
+    }
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
 fn v6_without_chunk_digests_reads_ranges_without_backfilling() {
     let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
     let root = tempfile::tempdir().unwrap();
