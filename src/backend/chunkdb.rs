@@ -1022,13 +1022,20 @@ impl ChunkDB {
     where
         F: FnOnce(&[u8]) -> io::Result<T>,
     {
+        self.with_chunk_snapshot(cs, |_, chunk| f(chunk))
+    }
+
+    pub(crate) fn with_chunk_snapshot<F, T>(&self, cs: &CheckSum, f: F) -> anyhow::Result<Option<T>>
+    where
+        F: FnOnce(usize, &[u8]) -> io::Result<T>,
+    {
         let begin = Instant::now();
         let rtxn = self.env.read_txn()?;
         let cs_on_disk = CheckSumOnDisk::from(*cs);
         let result = match self.data_db.get(&rtxn, &cs_on_disk)? {
             Some(chunk) => {
                 let len = chunk.len();
-                let res = f(chunk)?;
+                let res = f(rtxn.id(), chunk)?;
                 drop(rtxn);
                 self.enqueue_access_update(cs_on_disk);
                 Ok(Some((res, len)))

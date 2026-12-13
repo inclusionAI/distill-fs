@@ -30,6 +30,7 @@ nydus-api = { git = "https://github.com/dragonflyoss/nydus.git", rev = "5a9d42d8
 nydus-rafs = { git = "https://github.com/dragonflyoss/nydus.git", rev = "5a9d42d8b5cae5052b678ce324d79098f8ae19c1" }
 nydus-storage = { git = "https://github.com/dragonflyoss/nydus.git", rev = "5a9d42d8b5cae5052b678ce324d79098f8ae19c1", features = ["backend-localfs", "backend-oss", "backend-registry", "backend-http-proxy", "backend-s3"] }
 nydus-utils = { git = "https://github.com/dragonflyoss/nydus.git", rev = "5a9d42d8b5cae5052b678ce324d79098f8ae19c1" }
+once_cell = "1"
 opentelemetry = { version = "0.24", features = ["metrics"] }
 opentelemetry_sdk = { version = "0.24", features = ["metrics", "rt-tokio-current-thread"] }
 opentelemetry-otlp = { version = "0.17", features = ["metrics", "grpc-tonic"] }
