@@ -34,7 +34,8 @@ use std::fmt::{Display, Formatter};
 use std::io::{self, ErrorKind, Write};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -464,7 +465,7 @@ struct WriteQueue {
 struct WriterChannel {
     inner: Mutex<WriteQueue>,
     cond: Condvar,
-    mount_exit_deadline: OnceLock<Instant>,
+    mount_stopping: AtomicBool,
     #[cfg(test)]
     before_batch_write_txn: Mutex<Option<mpsc::Sender<()>>>,
 }
@@ -474,7 +475,7 @@ impl Default for WriterChannel {
         Self {
             inner: Mutex::new(WriteQueue::default()),
             cond: Condvar::new(),
-            mount_exit_deadline: OnceLock::new(),
+            mount_stopping: AtomicBool::new(false),
             #[cfg(test)]
             before_batch_write_txn: Mutex::new(None),
         }
@@ -623,12 +624,12 @@ impl WriterThread {
     }
 
     fn commit_access_batch(&self, batch: &[CheckSumOnDisk], now: u64) {
-        if self.channel.mount_exit_deadline.get().is_some() {
+        if self.channel.mount_stopping.load(Relaxed) {
             return;
         }
         match slow_write_txn(&self.env, "WriterThread::access_update") {
             Ok(mut wtxn) => {
-                if self.channel.mount_exit_deadline.get().is_some() {
+                if self.channel.mount_stopping.load(Relaxed) {
                     return;
                 }
                 for cs in batch {
@@ -694,7 +695,7 @@ impl WriterThread {
         deadline: Option<Instant>,
     ) -> anyhow::Result<()> {
         let check_deadline = || {
-            if deadline.is_some() && self.channel.mount_exit_deadline.get().is_some() {
+            if deadline.is_some() && self.channel.mount_stopping.load(Relaxed) {
                 return Err(io::Error::new(
                     ErrorKind::Interrupted,
                     "Mount shutting down",
@@ -925,35 +926,14 @@ impl ChunkDB {
         Ok((data_db, access_db, access_index))
     }
 
-    // Only the single-mount CLI owns the lifetime of its entire cache.
-    // Share one grace period between the backfill and writer threads.
+    // Only the single-mount CLI can cancel work for this entire writer.
     #[cfg(target_os = "linux")]
     pub(crate) fn begin_mount_shutdown(&self) {
-        self.writer_channel
-            .mount_exit_deadline
-            .get_or_init(|| Instant::now() + Duration::from_millis(50));
+        self.writer_channel.mount_stopping.store(true, Relaxed);
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn mount_stopping(&self) -> bool {
-        self.writer_channel.mount_exit_deadline.get().is_some()
-    }
-
-    pub(crate) fn join_cache_worker(&self, handle: thread::JoinHandle<()>) {
-        if let Some(deadline) = self.writer_channel.mount_exit_deadline.get() {
-            // LMDB's write_txn cannot be interrupted. A detached worker owns
-            // its environment and buffers until it returns or the process exits.
-            let mut delay = Duration::from_millis(1);
-            while !handle.is_finished() {
-                if Instant::now() >= *deadline {
-                    warn!("Mount exiting with a blocked ChunkDB worker");
-                    return;
-                }
-                thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
-                delay = (delay * 2).min(Duration::from_millis(20));
-            }
-        }
-        let _ = handle.join();
+        self.writer_channel.mount_stopping.load(Relaxed)
     }
 
     pub fn clear_stale_readers(&self) -> anyhow::Result<usize> {
@@ -1476,8 +1456,12 @@ impl Drop for ChunkDB {
             q.stop = true;
         }
         self.writer_channel.cond.notify_one();
-        if let Some(handle) = self.writer_handle.take() {
-            self.join_cache_worker(handle);
+        // The writer owns its LMDB environment and may still be waiting for
+        // another process, even when no backfill worker was started.
+        if !self.mount_stopping() {
+            if let Some(handle) = self.writer_handle.take() {
+                let _ = handle.join();
+            }
         }
     }
 }

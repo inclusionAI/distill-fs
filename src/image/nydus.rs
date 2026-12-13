@@ -900,13 +900,15 @@ impl fuse_backend_rs::api::filesystem::FileSystem for NydusImage {
 #[cfg(target_os = "linux")]
 impl Drop for NydusImage {
     fn drop(&mut self) {
-        if let Some(db) = &self.chunk_db {
-            if self.mount_process {
+        if self.mount_process {
+            if let Some(db) = &self.chunk_db {
                 db.begin_mount_shutdown();
             }
-            drop(self.store_tx.take());
+        }
+        drop(self.store_tx.take());
+        if !self.mount_process {
             if let Some(handle) = self.store_worker.take() {
-                db.join_cache_worker(handle);
+                let _ = handle.join();
             }
         }
     }
