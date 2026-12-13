@@ -61,7 +61,7 @@ RAFS images. The current implementation combines:
   a new entry. Other v6 blobs use only their blob-specific filecache.
 - When a Nydus mount shuts down, the CLI waits for the FUSE workers, then
   discards pending cache backfills and access-time updates. The two cache
-  threads share a one-second grace period. A busy ChunkDB can therefore leave
+  threads share a 50 ms grace period. A busy ChunkDB can therefore leave
   a cache miss for the next mount. Library callers still wait for backfill
   when dropping a `NydusImage`.
 - `gc-chunk --dry-run` only skips deletion. It does not print a deletion plan.

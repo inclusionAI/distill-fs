@@ -931,7 +931,7 @@ impl ChunkDB {
     pub(crate) fn begin_mount_shutdown(&self) {
         self.writer_channel
             .mount_exit_deadline
-            .get_or_init(|| Instant::now() + Duration::from_secs(1));
+            .get_or_init(|| Instant::now() + Duration::from_millis(50));
     }
 
     #[cfg(target_os = "linux")]

@@ -315,16 +315,28 @@ fn nydus_mount_reads_file() {
 #[test]
 #[ignore = "requires Linux FUSE privileges and nydus-image v2.4.0"]
 fn nydus_sigterm_with_blocked_backfill() {
-    nydus_sigterm_with_busy_writer(false);
+    nydus_sigterm_with_busy_writer(CacheScenario::Miss);
 }
 
 #[test]
 #[ignore = "requires Linux FUSE privileges and nydus-image v2.4.0"]
 fn nydus_sigterm_with_blocked_access_update() {
-    nydus_sigterm_with_busy_writer(true);
+    nydus_sigterm_with_busy_writer(CacheScenario::Hit);
 }
 
-fn nydus_sigterm_with_busy_writer(cache_hit: bool) {
+#[test]
+#[ignore = "requires Linux FUSE privileges and nydus-image v2.4.0"]
+fn nydus_sigterm_with_blocked_access_update_without_write_budget() {
+    nydus_sigterm_with_busy_writer(CacheScenario::HitWithoutWriteBudget);
+}
+
+enum CacheScenario {
+    Miss,
+    Hit,
+    HitWithoutWriteBudget,
+}
+
+fn nydus_sigterm_with_busy_writer(scenario: CacheScenario) {
     let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
     let temp = tempfile::tempdir().unwrap();
     let mnt = tempfile::tempdir_in(&temp).unwrap();
@@ -336,10 +348,16 @@ fn nydus_sigterm_with_busy_writer(cache_hit: bool) {
     let open =
         || ChunkDB::new_with_size_and_index_ctl(chunks.path(), Some(64 << 20), None).unwrap();
     let db = open();
+    let cache_hit = !matches!(scenario, CacheScenario::Miss);
     if cache_hit {
         db.add_chunk(&checksum, expected.to_vec()).unwrap();
     }
     drop(db);
+    if matches!(scenario, CacheScenario::HitWithoutWriteBudget) {
+        // A directory here prevents the backfill worker from starting.
+        // A cache hit still queues an access update on the ChunkDB writer.
+        fs::create_dir(chunks.path().join(".cache-write-budget")).unwrap();
+    }
 
     // Keep another process's writer busy from before the read until after
     // SIGTERM. The mount can open the existing databases with a read txn.
