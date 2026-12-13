@@ -248,7 +248,7 @@ impl V6Reader {
             ));
         }
         let n = writer.write(&data[start..end])?;
-        image.store_chunk_bg(checksum, data);
+        image.store_chunk_bg(checksum, Arc::new(data));
         Ok(n)
     }
 }

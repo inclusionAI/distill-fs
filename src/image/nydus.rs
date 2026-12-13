@@ -98,7 +98,7 @@ const MAP_FULL_RETRY_DELAY: Duration = Duration::from_secs(5);
 #[cfg(target_os = "linux")]
 struct ChunkStoreRequest {
     checksum: CheckSum,
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     deadline: Instant,
     permit: CacheWritePermit,
 }
@@ -443,7 +443,7 @@ impl V5Reader {
 
 impl NydusImage {
     #[cfg(target_os = "linux")]
-    fn store_chunk_bg(&self, cs: CheckSum, data: Vec<u8>) {
+    fn store_chunk_bg(&self, cs: CheckSum, data: Arc<Vec<u8>>) {
         let (Some(tx), Some(budget)) = (&self.store_tx, &self.store_budget) else {
             return;
         };
@@ -641,7 +641,7 @@ impl NydusImage {
         *total += n;
         *remaining -= n;
         if data.len() == chunk_uncompressed {
-            self.store_chunk_bg(cs, data);
+            self.store_chunk_bg(cs, Arc::new(data));
         }
         Ok(())
     }
@@ -915,7 +915,7 @@ mod tests {
             let permit = budget.try_reserve(data.capacity()).unwrap();
             tx.send(ChunkStoreRequest {
                 checksum,
-                data,
+                data: Arc::new(data),
                 deadline,
                 permit,
             })

@@ -54,7 +54,11 @@ fn expired_cache_backfill_releases_its_reservation() {
     assert!(other.try_reserve(1).is_none());
 
     let err = db
-        .add_cache_chunks(vec![(checksum, data)], vec![permit], Instant::now())
+        .add_cache_chunks(
+            vec![(checksum, Arc::new(data))],
+            vec![permit],
+            Instant::now(),
+        )
         .unwrap_err();
     assert_eq!(
         err.downcast_ref::<io::Error>().unwrap().kind(),
@@ -83,7 +87,7 @@ fn cache_backfill_expires_while_waiting_for_writer_lock() {
     let deadline = Instant::now() + Duration::from_secs(1);
     db.writer_channel.submit_high(WriteRequest::AddChunksBatch {
         batch: ChunkBatch {
-            chunks: vec![(checksum, data)],
+            chunks: vec![(checksum, Arc::new(data))],
             deadline: Some(deadline),
             _permits: vec![permit],
         },
@@ -692,7 +696,10 @@ fn batch_map_full_skips_gc_and_preserves_committed_chunks() {
     let permit = budget.try_reserve(bytes).unwrap();
     let err = db
         .add_cache_chunks(
-            chunks,
+            chunks
+                .into_iter()
+                .map(|(cs, data)| (cs, Arc::new(data)))
+                .collect(),
             vec![permit],
             Instant::now() + Duration::from_secs(10),
         )
