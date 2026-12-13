@@ -121,6 +121,9 @@ impl ChunkStoreWorker {
         let mut retry_after = None;
 
         while let Ok(req) = self.rx.recv() {
+            if self.chunk_db.mount_stopping() {
+                break;
+            }
             if retry_after.is_some_and(|deadline| Instant::now() < deadline) {
                 continue;
             }
@@ -136,6 +139,9 @@ impl ChunkStoreWorker {
                 .map(|req| ((req.checksum, req.data), req.permit))
                 .unzip();
             if let Err(e) = self.chunk_db.add_cache_chunks(chunks, permits, deadline) {
+                if self.chunk_db.mount_stopping() {
+                    break;
+                }
                 if matches!(
                     e.downcast_ref::<heed::Error>(),
                     Some(heed::Error::Mdb(heed::MdbError::MapFull))
@@ -178,7 +184,9 @@ pub struct NydusImage {
     #[cfg(target_os = "linux")]
     store_tx: Option<SyncSender<ChunkStoreRequest>>,
     #[cfg(target_os = "linux")]
-    store_worker: Mutex<Option<thread::JoinHandle<()>>>,
+    store_worker: Option<thread::JoinHandle<()>>,
+    #[cfg(target_os = "linux")]
+    mount_process: bool,
     #[cfg(target_os = "linux")]
     store_dropped_count: AtomicU64,
     #[cfg(target_os = "linux")]
@@ -264,9 +272,9 @@ impl NydusImage {
             let (tx, rx) = mpsc::sync_channel(CHUNK_STORE_REQ_BUF_SIZE);
             let worker = ChunkStoreWorker::new(chunk_db.clone(), rx);
             let handle = thread::spawn(move || worker.run());
-            (Some(tx), Mutex::new(Some(handle)))
+            (Some(tx), Some(handle))
         } else {
-            (None, Mutex::new(None))
+            (None, None)
         };
 
         Ok(Self {
@@ -280,6 +288,8 @@ impl NydusImage {
             #[cfg(target_os = "linux")]
             store_worker,
             #[cfg(target_os = "linux")]
+            mount_process: false,
+            #[cfg(target_os = "linux")]
             store_dropped_count: AtomicU64::new(0),
             #[cfg(target_os = "linux")]
             store_warn_limiter: RateLimitedLog::new(5),
@@ -288,6 +298,12 @@ impl NydusImage {
             i_time,
             metrics: FsReadMetrics::new("nydus"),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn for_mount_process(mut self) -> Self {
+        self.mount_process = true;
+        self
     }
 
     #[cfg(target_os = "linux")]
@@ -884,13 +900,13 @@ impl fuse_backend_rs::api::filesystem::FileSystem for NydusImage {
 #[cfg(target_os = "linux")]
 impl Drop for NydusImage {
     fn drop(&mut self) {
-        // Drop the sender to signal the worker thread to exit
-        drop(self.store_tx.take());
-
-        // Wait for the worker thread to finish
-        if let Ok(mut guard) = self.store_worker.lock() {
-            if let Some(handle) = guard.take() {
-                let _ = handle.join();
+        if let Some(db) = &self.chunk_db {
+            if self.mount_process {
+                db.begin_mount_shutdown();
+            }
+            drop(self.store_tx.take());
+            if let Some(handle) = self.store_worker.take() {
+                db.join_cache_worker(handle);
             }
         }
     }
