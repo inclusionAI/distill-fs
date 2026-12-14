@@ -265,6 +265,28 @@ If `--chunk-server-sock` is omitted, the Unix socket defaults to:
 Mount processes that use the same `chunk_db_dir` automatically default to that
 socket path too.
 
+### RAFS peer reads
+
+With ChunkDB enabled, v5 and eligible v6 blobs share logical chunks by
+digest and hash algorithm. Reads check recent data, ChunkDB and the local
+blob cache before asking the local chunk server. A peer can serve the same
+plaintext across formats without a blob range index. A v6 mount still needs
+its authenticated digest table. Blobs without one keep the native read path.
+
+A Unix socket GetChunk miss can fetch a whole chunk from a peer. The server
+verifies the payload before replying. The mount serves the requested range
+and queues bounded asynchronous backfill. TCP GetChunk stays local to avoid
+forwarding loops. The wire format is unchanged. An older local server
+returns a miss, so upgrade serve-chunk to enable logical peer reads.
+
+The mount option `--rafs-peer-timeout-ms` defaults to 25 ms and is capped
+by `--chunk-server-timeout-ms`. Set it to zero for fast local origins where
+peer lookup costs more than reading the blob. This option only controls
+logical reads. The existing v5 blob deduplication and prefetch path remains
+available. On a miss, timeout, invalid reply or chunk over the 4 MiB wire
+limit the mount continues with its usual backend. A timeout opens the
+read client's circuit breaker independently of chunk registration.
+
 ### Peer configuration
 
 There are two peer-discovery modes:

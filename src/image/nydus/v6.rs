@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::NydusImage;
+use super::{CacheWritePermit, NydusImage};
 use crate::backend::chunkdb::CheckSum;
 use fuse_backend_rs::api::filesystem::ZeroCopyWriter;
 use fuse_backend_rs::file_buf::FileVolatileSlice;
@@ -27,11 +27,11 @@ use nydus_storage::factory::BLOB_FACTORY;
 use nydus_storage::meta::toc::{TocEntryList, TocLocation, TOC_ENTRY_BLOB_DIGEST};
 use nydus_utils::digest::DigestData;
 use once_cell::sync::OnceCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tempfile::TempDir;
 use tracing::info;
 
@@ -40,7 +40,6 @@ pub(super) struct V6Reader {
     shared_blobs: HashMap<u32, SharedBlob>,
     // Fields drop in order. Release the device before collecting its filecache.
     _cache: CacheLifetime,
-    recent: RecentChunks,
 }
 
 // Nydus 2.4 couples loading the digest table to filecache validation.
@@ -102,46 +101,6 @@ impl SharedBlob {
         let mut digests = vec![0; len];
         entry.extract_from_buf(&raw, &mut digests.as_mut_slice())?;
         Ok(digests)
-    }
-}
-
-// A single logical chunk often spans several concurrent FUSE requests.
-// Keep a small window of backend reads while asynchronous backfill runs.
-#[derive(Default)]
-struct RecentChunks(Mutex<VecDeque<Arc<Chunk>>>);
-
-struct Chunk {
-    checksum: CheckSum,
-    len: usize,
-    data: OnceCell<Arc<Vec<u8>>>,
-}
-
-impl RecentChunks {
-    fn entry(&self, checksum: CheckSum, len: usize) -> Arc<Chunk> {
-        const MAX_ENTRIES: usize = 16;
-        const MAX_BYTES: usize = 8 << 20;
-        let mut entries = self.0.lock().unwrap();
-        if let Some(i) = entries
-            .iter()
-            .position(|c| c.checksum == checksum && c.len == len)
-        {
-            let hit = entries.remove(i).unwrap();
-            entries.push_front(hit.clone());
-            return hit;
-        }
-        let chunk = Arc::new(Chunk {
-            checksum,
-            len,
-            data: OnceCell::new(),
-        });
-        if len <= MAX_BYTES {
-            let mut total = len + entries.iter().map(|c| c.len).sum::<usize>();
-            while entries.len() >= MAX_ENTRIES || total > MAX_BYTES {
-                total -= entries.pop_back().unwrap().len;
-            }
-            entries.push_front(chunk.clone());
-        }
-        chunk
     }
 }
 
@@ -260,7 +219,6 @@ impl V6Reader {
             device,
             _cache: lifetime,
             shared_blobs,
-            recent: RecentChunks::default(),
         })
     }
 
@@ -321,21 +279,15 @@ impl V6Reader {
                 "invalid RAFS v6 logical chunk range",
             ));
         }
-        let end = end as usize;
         let checksum = blob.checksum(desc)?;
-        let chunk = self.recent.entry(checksum, whole as usize);
-        if let Some(data) = chunk.data.get() {
-            return writer.write(&data[start..end]);
-        }
-        if let Some(n) = image.read_from_chunkdb(&checksum, start, end - start, writer)? {
-            return Ok(n);
-        }
-        // Never hold the cache lock during I/O. Concurrent readers of this
-        // chunk share one load, and a failed load remains retryable.
-        let data = chunk.data.get_or_try_init(|| {
-            self.load_chunk(image, blob.cache.as_ref(), desc, checksum, whole)
-        })?;
-        writer.write(&data[start..end])
+        image.read_logical_chunk(
+            checksum,
+            whole as usize,
+            start..end as usize,
+            writer,
+            || blob.cache.get_chunk_map().is_ready(&desc.chunkinfo),
+            |cached| self.load_chunk(image, blob.cache.as_ref(), desc, cached),
+        )
     }
 
     fn load_chunk(
@@ -343,19 +295,15 @@ impl V6Reader {
         image: &NydusImage,
         cache: &dyn BlobCache,
         desc: &BlobIoDesc,
-        checksum: CheckSum,
-        whole: u32,
-    ) -> io::Result<Arc<Vec<u8>>> {
+        cached: bool,
+    ) -> io::Result<(Vec<u8>, Option<CacheWritePermit>)> {
+        let whole = desc.chunkinfo.uncompressed_size();
         let mut data = vec![0; whole as usize];
         // Bypass the blob filecache only if we have room for backfill.
         // Under pressure, let Nydus cache the read and try the queue again
         // after I/O. Keep existing filecache hits and batches on the device.
         let reserved = match &image.store_budget {
-            Some(budget)
-                if !cache.is_batch() && !cache.get_chunk_map().is_ready(&desc.chunkinfo)? =>
-            {
-                budget.try_reserve(data.capacity())
-            }
+            Some(budget) if !cache.is_batch() && !cached => budget.try_reserve(data.capacity()),
             _ => None,
         };
         if reserved.is_some() {
@@ -373,9 +321,7 @@ impl V6Reader {
                 ));
             }
         }
-        let data = Arc::new(data);
-        image.store_chunk_bg(checksum, data.clone(), reserved);
-        Ok(data)
+        Ok((data, reserved))
     }
 }
 
@@ -415,27 +361,5 @@ impl ZeroCopyWriter for ChunkBuffer<'_> {
         }
         self.0 = &mut std::mem::take(&mut self.0)[n..];
         Ok(n)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::backend::chunkdb::CheckSumMethod;
-
-    fn checksum(data: &[u8]) -> CheckSum {
-        CheckSum::from_data(data, CheckSumMethod::Blake3)
-    }
-
-    #[test]
-    fn recent_chunks_share_loads_and_bound_retained_bytes() {
-        let recent = RecentChunks::default();
-        let key = checksum(b"first");
-        let len = 5 << 20;
-        let first = recent.entry(key, len);
-        assert!(Arc::ptr_eq(&first, &recent.entry(key, len)));
-        assert!(!Arc::ptr_eq(&first, &recent.entry(key, 1)));
-        recent.entry(checksum(b"second"), len);
-        assert!(!Arc::ptr_eq(&first, &recent.entry(key, len)));
     }
 }

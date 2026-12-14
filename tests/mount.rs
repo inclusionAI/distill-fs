@@ -432,6 +432,104 @@ fn read_range(image: &NydusImage, offset: u64, len: u32, limit: usize) -> io::Re
 
 #[test]
 #[ignore = "requires nydus-image v2.4.0"]
+fn rafs_reads_verified_peer_bytes_and_falls_back_on_bad_data() {
+    use distill_fs::backend::peer::{
+        ChunkServer, LocalChunkClient, PeerClient, PeerRuntime, StaticPeers,
+    };
+
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let runtime = PeerRuntime::new().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let db = Arc::new(ChunkDB::new(remote.path()).unwrap());
+    let expected = b"shared logical bytes";
+    let key = CheckSum::from_data(expected, CheckSumMethod::Blake3);
+    db.add_chunk(&key, expected.to_vec()).unwrap();
+    let bad = b"bad peer";
+    db.add_chunk(
+        &CheckSum::from_data(bad, CheckSumMethod::Blake3),
+        vec![0; bad.len()],
+    )
+    .unwrap();
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let server = ChunkServer::new(
+        runtime.clone(),
+        db,
+        addr,
+        remote.path().join("peer.sock"),
+        None,
+    )
+    .unwrap();
+    let peers = Arc::new(StaticPeers::new(vec![server.local_addr().unwrap()]));
+    let stop = server.shutdown_handle();
+    let handle = thread::spawn(move || server.run().unwrap());
+
+    for version in ["5", "6"] {
+        let root = tempfile::tempdir().unwrap();
+        let chunks = tempfile::tempdir_in(&root).unwrap();
+        let index = tempfile::tempdir_in(&root).unwrap();
+        let db = Arc::new(ChunkDB::new(chunks.path()).unwrap());
+        let index = Arc::new(IndexDB::open(index.path()).unwrap());
+        let sock = root.path().join("local.sock");
+        let peer = Arc::new(PeerClient::new(runtime.clone(), peers.clone()));
+        let local = ChunkServer::new(runtime.clone(), db.clone(), addr, &sock, Some(peer)).unwrap();
+        let local_addr = local.local_addr().unwrap();
+        let shutdown = local.shutdown_handle();
+        let task = thread::spawn(move || local.run().unwrap());
+        // TCP GetChunk must not forward a miss, even if this server has peers.
+        let tcp = PeerClient::new(
+            runtime.clone(),
+            Arc::new(StaticPeers::new(vec![local_addr])),
+        );
+        assert!(runtime.block_on(tcp.fetch_chunk(&key)).is_none());
+        let client = Arc::new(LocalChunkClient::new(
+            runtime.clone(),
+            &sock,
+            Duration::from_secs(2),
+        ));
+        let mut options = vec![
+            "--fs-version",
+            version,
+            "--compressor",
+            "none",
+            "--digester",
+            "blake3",
+        ];
+        if version == "6" {
+            options.extend(["--features", "blob-toc"]);
+        }
+        for bytes in [expected.as_slice(), bad.as_slice()] {
+            let fixture = tempfile::tempdir_in(&root).unwrap();
+            let (boot, cfg) = build_nydus_fixture(&tool, &fixture, bytes, &options);
+            if bytes == expected {
+                // Keep the metadata intact. Only the peer has the correct payload.
+                let blob = boot.parent().unwrap().join(&fixture_blobs(&fixture)[0]);
+                let mut data = fs::read(&blob).unwrap();
+                assert!(data.starts_with(bytes));
+                data[..bytes.len()].fill(0);
+                fs::write(blob, data).unwrap();
+            }
+            let image = NydusImage::new(
+                &boot,
+                &cfg,
+                "",
+                Some((db.clone(), index.clone())),
+                Some(client.clone()),
+            )
+            .unwrap();
+            assert_eq!(read_range(&image, 1, 3, 3).unwrap(), &bytes[1..4]);
+            drop(image);
+            let checksum = CheckSum::from_data(bytes, CheckSumMethod::Blake3);
+            assert_eq!(db.get_chunk(&checksum).unwrap().unwrap(), bytes);
+        }
+        shutdown.shutdown();
+        task.join().unwrap();
+    }
+    stop.shutdown();
+    handle.join().unwrap();
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
 fn nydus_directory_entries_match_lookup_and_getattr() -> io::Result<()> {
     use fuse_backend_rs::abi::fuse_abi::ROOT_ID;
     use std::collections::BTreeMap;

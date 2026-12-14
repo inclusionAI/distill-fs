@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #[cfg(target_os = "linux")]
+mod chunk;
 #[cfg(target_os = "linux")]
 mod v6;
 
@@ -180,6 +181,10 @@ pub struct NydusImage {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     chunk_db: Option<Arc<ChunkDB>>,
     #[cfg(target_os = "linux")]
+    recent: chunk::RecentChunks,
+    #[cfg(target_os = "linux")]
+    peer: Option<Arc<LocalChunkClient>>,
+    #[cfg(target_os = "linux")]
     store_budget: Option<CacheWriteBudget>,
     #[cfg(target_os = "linux")]
     store_tx: Option<SyncSender<ChunkStoreRequest>>,
@@ -245,7 +250,7 @@ impl NydusImage {
                 backend: GeneralBackend::from_config(backend)?,
                 cache_dir: cache_dir.to_owned(),
                 dedup_db,
-                local_chunk_client,
+                local_chunk_client: local_chunk_client.clone(),
             })
         };
         #[cfg(target_os = "linux")]
@@ -287,6 +292,10 @@ impl NydusImage {
             reader,
             chunk_db,
             #[cfg(target_os = "linux")]
+            recent: chunk::RecentChunks::default(),
+            #[cfg(target_os = "linux")]
+            peer: local_chunk_client,
+            #[cfg(target_os = "linux")]
             store_budget,
             #[cfg(target_os = "linux")]
             store_tx,
@@ -308,6 +317,16 @@ impl NydusImage {
     #[cfg(target_os = "linux")]
     pub(crate) fn for_mount_process(mut self) -> Self {
         self.mount_process = true;
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn with_peer_timeout(mut self, timeout: Duration) -> Self {
+        self.peer = self
+            .peer
+            .as_ref()
+            .filter(|_| !timeout.is_zero())
+            .map(|client| Arc::new(client.read_client(timeout)));
         self
     }
 
@@ -392,6 +411,20 @@ impl V5Reader {
             readers.insert(blob_id, final_reader.clone());
             Ok(final_reader)
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_cached(&self, chunk: &dyn BlobChunkInfo, blob: &BlobInfo) -> bool {
+        if chunk.compressed_size() == 0 {
+            return true;
+        }
+        !self.cache_dir.is_empty()
+            && self.get_blob_reader(blob).is_ok_and(|reader| {
+                reader.is_cached(
+                    chunk.compressed_offset() as usize,
+                    chunk.compressed_size() as usize,
+                )
+            })
     }
 
     #[cfg(target_os = "linux")]
@@ -636,35 +669,25 @@ impl NydusImage {
         let wanted = (*remaining).min(chunk_uncompressed - chunk_offset);
         let cs = chunk_checksum(chunk_info.chunk_id().as_ref(), &blob)?;
 
-        if let Some(n) = self.read_from_chunkdb(&cs, chunk_offset, wanted, w)? {
-            *total += n;
-            *remaining -= n;
-            return Ok(());
-        }
-
-        let data = reader
-            .read_chunk_data(chunk_info.as_ref(), &blob)
-            .inspect_err(|e| {
-                error!(err = debug(e), "Failed to read chunk data.");
-            })?;
-        let end = chunk_offset + wanted;
-        if end > data.len() {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "chunk data is shorter than expected",
-            ));
-        }
-        let n = w.write(&data[chunk_offset..end]).inspect_err(|e| {
-            error!(
-                err = debug(e),
-                "Failed to write chunk data to FUSE response."
-            );
-        })?;
+        let n = self.read_logical_chunk(
+            cs,
+            chunk_uncompressed,
+            chunk_offset..chunk_offset + wanted,
+            w,
+            || Ok(reader.is_cached(chunk_info.as_ref(), &blob)),
+            |_| {
+                let data = reader.read_chunk_data(chunk_info.as_ref(), &blob)?;
+                if data.len() != chunk_uncompressed {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "invalid RAFS v5 chunk length",
+                    ));
+                }
+                Ok((data, None))
+            },
+        )?;
         *total += n;
         *remaining -= n;
-        if data.len() == chunk_uncompressed {
-            self.store_chunk_bg(cs, Arc::new(data), None);
-        }
         Ok(())
     }
 }

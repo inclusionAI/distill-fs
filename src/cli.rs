@@ -108,6 +108,9 @@ struct FsOptions {
     chunk_server_sock: String,
     #[arg(long, default_value_t = 1000)]
     chunk_server_timeout_ms: u64,
+    /// Wait for a logical RAFS peer read in ms. Zero disables this lookup.
+    #[arg(long, default_value_t = 25)]
+    rafs_peer_timeout_ms: u64,
     #[arg(long, default_value_t = DEFAULT_TOKIO_WORKER_THREADS)]
     tokio_worker_threads: usize,
     #[arg(long, default_value = "")]
@@ -508,6 +511,9 @@ pub fn run() -> anyhow::Result<()> {
                         dedup_db,
                         local_chunk_client,
                     )?;
+                    #[cfg(target_os = "linux")]
+                    let fs =
+                        fs.with_peer_timeout(Duration::from_millis(fs_opts.rafs_peer_timeout_ms));
                     info!("NydusImage::new took {:?}", t.elapsed());
 
                     #[cfg(target_os = "linux")]

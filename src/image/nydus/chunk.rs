@@ -1,0 +1,123 @@
+// Copyright (c) 2026 Ant Group Corporation.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::{CacheWritePermit, CheckSum, NydusImage, ZeroCopyWriter};
+use once_cell::sync::OnceCell;
+use std::collections::VecDeque;
+use std::io;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+
+impl NydusImage {
+    pub(super) fn read_logical_chunk(
+        &self,
+        checksum: CheckSum,
+        whole: usize,
+        range: Range<usize>,
+        writer: &mut dyn ZeroCopyWriter,
+        cached: impl FnOnce() -> io::Result<bool>,
+        load: impl FnOnce(bool) -> io::Result<(Vec<u8>, Option<CacheWritePermit>)>,
+    ) -> io::Result<usize> {
+        if self.chunk_db.is_none() || checksum.raw == [0; 32] {
+            let (data, _) = load(false)?;
+            return writer.write(&data[range]);
+        }
+        let chunk = self.recent.entry(checksum, whole);
+        if let Some(data) = chunk.data.get() {
+            return writer.write(&data[range]);
+        }
+        if let Some(n) = self.read_from_chunkdb(&checksum, range.start, range.len(), writer)? {
+            return Ok(n);
+        }
+        // Coalesce peer and origin reads without holding the cache lock during I/O.
+        let data = chunk.data.get_or_try_init(|| -> io::Result<_> {
+            let local = cached()?;
+            let peer = self
+                .peer
+                .as_ref()
+                .filter(|_| !local)
+                .and_then(|client| client.read_chunk_blocking(&checksum, whole));
+            let (data, permit) = match peer {
+                Some(data) => (data, None),
+                None => load(local)?,
+            };
+            let data = Arc::new(data);
+            self.store_chunk_bg(checksum, data.clone(), permit);
+            Ok(data)
+        })?;
+        writer.write(&data[range])
+    }
+}
+
+// A single logical chunk often spans several concurrent FUSE requests.
+// Keep a small window of backend reads while asynchronous backfill runs.
+#[derive(Default)]
+pub(super) struct RecentChunks(Mutex<VecDeque<Arc<Chunk>>>);
+
+struct Chunk {
+    checksum: CheckSum,
+    len: usize,
+    data: OnceCell<Arc<Vec<u8>>>,
+}
+
+impl RecentChunks {
+    fn entry(&self, checksum: CheckSum, len: usize) -> Arc<Chunk> {
+        const MAX_ENTRIES: usize = 16;
+        const MAX_BYTES: usize = 8 << 20;
+        let mut entries = self.0.lock().unwrap();
+        if let Some(i) = entries
+            .iter()
+            .position(|c| c.checksum == checksum && c.len == len)
+        {
+            let hit = entries.remove(i).unwrap();
+            entries.push_front(hit.clone());
+            return hit;
+        }
+        let chunk = Arc::new(Chunk {
+            checksum,
+            len,
+            data: OnceCell::new(),
+        });
+        if len <= MAX_BYTES {
+            let mut total = len + entries.iter().map(|c| c.len).sum::<usize>();
+            while entries.len() >= MAX_ENTRIES || total > MAX_BYTES {
+                total -= entries.pop_back().unwrap().len;
+            }
+            entries.push_front(chunk.clone());
+        }
+        chunk
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::chunkdb::CheckSumMethod;
+
+    fn checksum(data: &[u8]) -> CheckSum {
+        CheckSum::from_data(data, CheckSumMethod::Blake3)
+    }
+
+    #[test]
+    fn recent_chunks_share_loads_and_bound_retained_bytes() {
+        let recent = RecentChunks::default();
+        let key = checksum(b"first");
+        let len = 5 << 20;
+        let first = recent.entry(key, len);
+        assert!(Arc::ptr_eq(&first, &recent.entry(key, len)));
+        assert!(!Arc::ptr_eq(&first, &recent.entry(key, 1)));
+        recent.entry(checksum(b"second"), len);
+        assert!(!Arc::ptr_eq(&first, &recent.entry(key, len)));
+    }
+}
