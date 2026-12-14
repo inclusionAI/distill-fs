@@ -215,7 +215,12 @@ impl NydusImage {
         let reader = if sb.meta.is_v6() {
             #[cfg(target_os = "linux")]
             {
-                NydusReader::V6(v6::V6Reader::new(&sb, config, cache_dir)?)
+                NydusReader::V6(v6::V6Reader::new(
+                    &sb,
+                    config,
+                    cache_dir,
+                    chunk_db.is_some(),
+                )?)
             }
             #[cfg(not(target_os = "linux"))]
             return Err(io::Error::new(ErrorKind::Unsupported, "RAFS v6 requires Linux").into());
@@ -315,12 +320,12 @@ impl NydusImage {
 }
 
 #[cfg(target_os = "linux")]
-fn chunk_checksum(chunk: &dyn BlobChunkInfo, blob: &BlobInfo) -> io::Result<CheckSum> {
+fn chunk_checksum(digest: &[u8], blob: &BlobInfo) -> io::Result<CheckSum> {
     let method = match blob.digester() {
         DigestAlgorithm::Blake3 => CheckSumMethod::Blake3,
         DigestAlgorithm::Sha256 => CheckSumMethod::Sha256,
     };
-    CheckSum::new(chunk.chunk_id().as_ref(), method)
+    CheckSum::new(digest, method)
 }
 
 impl V5Reader {
@@ -613,7 +618,7 @@ impl NydusImage {
             ));
         }
         let wanted = (*remaining).min(chunk_uncompressed - chunk_offset);
-        let cs = chunk_checksum(chunk_info.as_ref(), &blob)?;
+        let cs = chunk_checksum(chunk_info.chunk_id().as_ref(), &blob)?;
 
         if let Some(n) = self.read_from_chunkdb(&cs, chunk_offset, wanted, w)? {
             *total += n;

@@ -24,54 +24,84 @@ use nydus_storage::device::{
     BlobChunkInfo, BlobDevice, BlobFeatures, BlobInfo, BlobIoDesc, BlobIoVec,
 };
 use nydus_storage::factory::BLOB_FACTORY;
+use nydus_storage::meta::toc::{TocEntryList, TocLocation, TOC_ENTRY_BLOB_DIGEST};
+use nydus_utils::digest::DigestData;
 use once_cell::sync::OnceCell;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
-use tracing::{info, warn};
+use tracing::info;
 
 pub(super) struct V6Reader {
     device: BlobDevice,
-    authenticated_blobs: HashMap<u32, Arc<dyn BlobCache>>,
+    shared_blobs: HashMap<u32, SharedBlob>,
     // Fields drop in order. Release the device before collecting its filecache.
     _cache: CacheLifetime,
     recent: RecentChunks,
-    verified: VerifiedChunks,
 }
 
-// An LMDB read transaction identifies an immutable snapshot. A later
-// commit may delete and replace any key, so never reuse verification
-// across snapshots or keep a transaction open between requests.
-#[derive(Default)]
-struct VerifiedChunks(Mutex<Verified>);
-
-#[derive(Default)]
-struct Verified {
-    snapshot: usize,
-    chunks: BTreeSet<CheckSum>,
+// Nydus 2.4 couples loading the digest table to filecache validation.
+// Load the authenticated metadata on demand for dedup keys only.
+struct SharedBlob {
+    cache: Arc<dyn BlobCache>,
+    digests: OnceCell<Vec<u8>>,
 }
 
-impl VerifiedChunks {
-    fn check(&self, snapshot: usize, checksum: CheckSum, data: &[u8]) -> bool {
+impl SharedBlob {
+    fn checksum(&self, desc: &BlobIoDesc) -> io::Result<CheckSum> {
+        let digests = self
+            .digests
+            .get_or_try_init(|| self.load_digests(&desc.blob))?;
+        let start = desc.chunkinfo.id() as usize * size_of::<DigestData>();
+        let digest = digests
+            .get(start..start + size_of::<DigestData>())
+            .filter(|d| *d != [0; 32])
+            .ok_or_else(|| {
+                io::Error::new(ErrorKind::InvalidData, "missing RAFS v6 chunk digest")
+            })?;
+        super::chunk_checksum(digest, &desc.blob)
+    }
+
+    fn load_digests(&self, blob: &BlobInfo) -> io::Result<Vec<u8>> {
+        let reader = self.cache.reader();
+        let size = u64::from(blob.blob_toc_size());
+        let offset = reader
+            .blob_size()
+            .map_err(|e| io::Error::other(e.to_string()))?
+            .checked_sub(size)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid RAFS blob ToC size"))?;
+        let location = TocLocation::with_digest(offset, size, (*blob.blob_toc_digest()).into());
+        let toc = TocEntryList::read_from_blob::<io::Sink>(reader, None, &location)?;
+        let entry = toc
+            .get_entry(TOC_ENTRY_BLOB_DIGEST)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "missing RAFS digest table"))?;
+        let len = blob.chunk_count() as usize * size_of::<DigestData>();
+        if entry.uncompressed_size() != len as u64
+            || entry.compressed_size() > offset.saturating_sub(entry.compressed_offset())
         {
-            let state = self.0.lock().unwrap();
-            if state.snapshot == snapshot && state.chunks.contains(&checksum) {
-                return true;
-            }
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid RAFS digest table size",
+            ));
         }
-        if CheckSum::from_data(data, checksum.method) != checksum {
-            return false;
+        let mut raw = vec![0; entry.compressed_size() as usize];
+        if reader
+            .read_all(&mut raw, entry.compressed_offset())
+            .map_err(|e| io::Error::other(e.to_string()))?
+            != raw.len()
+        {
+            return Err(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "short RAFS digest table",
+            ));
         }
-        let mut state = self.0.lock().unwrap();
-        if state.snapshot != snapshot || state.chunks.len() >= 4096 {
-            state.chunks.clear();
-            state.snapshot = snapshot;
-        }
-        state.chunks.insert(checksum);
-        true
+        // Nydus verifies the table against the authenticated ToC here.
+        let mut digests = vec![0; len];
+        entry.extract_from_buf(&raw, &mut digests.as_mut_slice())?;
+        Ok(digests)
     }
 }
 
@@ -134,7 +164,12 @@ fn trusted_chunk_digests(blob: &BlobInfo) -> bool {
 }
 
 impl V6Reader {
-    pub(super) fn new(sb: &RafsSuper, mut config: ConfigV2, cache_dir: &str) -> io::Result<Self> {
+    pub(super) fn new(
+        sb: &RafsSuper,
+        mut config: ConfigV2,
+        cache_dir: &str,
+        dedup: bool,
+    ) -> io::Result<Self> {
         let blobs = sb.superblock.get_blob_infos();
         let unsupported =
             sb.meta.flags & (RafsSuperFlags::TARTFS_MODE | RafsSuperFlags::ENCRYPTION_ASE_128_XTS);
@@ -187,9 +222,6 @@ impl V6Reader {
         };
         config.cache = Some(CacheConfigV2 {
             cache_type: "filecache".to_owned(),
-            // Nydus 2.4 loads the authenticated digest table only when
-            // validation is enabled. Other images use its filecache defaults.
-            cache_validate: blobs.iter().any(|b| trusted_chunk_digests(b)),
             file_cache: Some(FileCacheConfig {
                 work_dir: dir
                     .to_str()
@@ -203,11 +235,17 @@ impl V6Reader {
         });
         let config = Arc::new(config);
         let device = BlobDevice::new(&config, &blobs)?;
-        // Reuse the device's cache entries for direct reads on shared misses.
-        let mut authenticated_blobs = HashMap::new();
-        for blob in blobs.iter().filter(|b| trusted_chunk_digests(b)) {
-            let cache = BLOB_FACTORY.new_blob_cache(&config, blob)?;
-            authenticated_blobs.insert(blob.blob_index(), cache);
+        let mut shared_blobs = HashMap::new();
+        if dedup {
+            for blob in blobs.iter().filter(|b| trusted_chunk_digests(b)) {
+                shared_blobs.insert(
+                    blob.blob_index(),
+                    SharedBlob {
+                        cache: BLOB_FACTORY.new_blob_cache(&config, blob)?,
+                        digests: OnceCell::new(),
+                    },
+                );
+            }
         }
         if sb.meta.has_inlined_chunk_digest() {
             sb.superblock.set_blob_device(device.clone());
@@ -215,20 +253,19 @@ impl V6Reader {
         info!(
             rafs_version = 6,
             blobs = blobs.len(),
-            blobs_with_authenticated_chunk_digests = authenticated_blobs.len(),
+            shared_blobs = shared_blobs.len(),
             "Mounted native RAFS reader with blob-scoped filecache"
         );
         Ok(Self {
             device,
             _cache: lifetime,
-            authenticated_blobs,
+            shared_blobs,
             recent: RecentChunks::default(),
-            verified: VerifiedChunks::default(),
         })
     }
 
     pub(super) fn supports_chunk_db(&self) -> bool {
-        !self.authenticated_blobs.is_empty()
+        !self.shared_blobs.is_empty()
     }
 
     pub(super) fn read(
@@ -246,11 +283,11 @@ impl V6Reader {
         let mut total = 0;
         for mut vec in inode.alloc_bio_vecs(&self.device, offset, len, true)? {
             let expected = vec.size() as usize;
-            let count = if let Some(cache) = self.authenticated_blobs.get(&vec.blob_index()) {
+            let count = if let Some(blob) = self.shared_blobs.get(&vec.blob_index()) {
                 let mut bytes = 0;
                 for i in 0..vec.len() {
                     let desc = vec.blob_io_desc(i).unwrap();
-                    let n = self.read_chunk(image, cache.as_ref(), desc, writer)?;
+                    let n = self.read_chunk(image, blob, desc, writer)?;
                     bytes += n;
                     if n < desc.size as usize {
                         break;
@@ -271,7 +308,7 @@ impl V6Reader {
     fn read_chunk(
         &self,
         image: &NydusImage,
-        cache: &dyn BlobCache,
+        blob: &SharedBlob,
         desc: &BlobIoDesc,
         writer: &mut dyn ZeroCopyWriter,
     ) -> io::Result<usize> {
@@ -285,34 +322,19 @@ impl V6Reader {
             ));
         }
         let end = end as usize;
-        let checksum = super::chunk_checksum(&desc.chunkinfo, &desc.blob)?;
-        if checksum.raw == [0; 32] {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "RAFS v6 blob advertised a missing chunk digest",
-            ));
-        }
+        let checksum = blob.checksum(desc)?;
         let chunk = self.recent.entry(checksum, whole as usize);
         if let Some(data) = chunk.data.get() {
             return writer.write(&data[start..end]);
         }
-        if let Some(db) = &image.chunk_db {
-            match db.with_chunk_snapshot(&checksum, |snapshot, data| {
-                if data.len() != whole as usize || !self.verified.check(snapshot, checksum, data) {
-                    return Ok(None);
-                }
-                Ok(Some(writer.write(&data[start..end])))
-            }) {
-                Ok(Some(Some(written))) => return written,
-                Ok(_) => {}
-                Err(e) => warn!(err = debug(e), "Failed to read shared RAFS chunk"),
-            }
+        if let Some(n) = image.read_from_chunkdb(&checksum, start, end - start, writer)? {
+            return Ok(n);
         }
         // Never hold the cache lock during I/O. Concurrent readers of this
         // chunk share one load, and a failed load remains retryable.
-        let data = chunk
-            .data
-            .get_or_try_init(|| self.load_chunk(image, cache, desc, checksum, whole))?;
+        let data = chunk.data.get_or_try_init(|| {
+            self.load_chunk(image, blob.cache.as_ref(), desc, checksum, whole)
+        })?;
         writer.write(&data[start..end])
     }
 
@@ -351,18 +373,6 @@ impl V6Reader {
                 ));
             }
         }
-        // Nydus validates ordinary chunks on both read paths.
-        // Batch decoding can skip that check, and CRC can replace the digest.
-        let verify = !cache.need_validation()
-            || desc.chunkinfo.is_batch()
-            || desc.chunkinfo.has_crc32()
-            || desc.blob.is_legacy_stargz();
-        if verify && CheckSum::from_data(&data, checksum.method) != checksum {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "RAFS v6 logical chunk digest mismatch",
-            ));
-        }
         let data = Arc::new(data);
         image.store_chunk_bg(checksum, data.clone(), reserved);
         Ok(data)
@@ -370,7 +380,7 @@ impl V6Reader {
 }
 
 // BlobDevice supplies a FileReadWriteVolatile to the FUSE writer. Capture
-// one logical chunk only when verifying and backfilling shared plaintext.
+// one logical chunk for backfill when using the filecache path.
 struct ChunkBuffer<'a>(&'a mut [u8]);
 
 impl Write for ChunkBuffer<'_> {
@@ -415,16 +425,6 @@ mod tests {
 
     fn checksum(data: &[u8]) -> CheckSum {
         CheckSum::from_data(data, CheckSumMethod::Blake3)
-    }
-
-    #[test]
-    fn recheck_replaced_chunks_after_a_commit() {
-        let verified = VerifiedChunks::default();
-        let key = checksum(b"good");
-        assert!(verified.check(1, key, b"good"));
-        assert!(!verified.check(2, key, b"evil"));
-        assert!(verified.check(2, key, b"good"));
-        assert!(!verified.check(3, key, b"evil"));
     }
 
     #[test]

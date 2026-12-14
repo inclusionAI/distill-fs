@@ -98,6 +98,12 @@ fn prefetch_chunk_via_local_client() {
     assert!(local_client.prefetch_chunk_blocking(&checksum));
     assert_eq!(local_db.get_chunk(&checksum).unwrap().unwrap(), data);
 
+    // Local data is trusted, but a peer must supply the requested digest.
+    let wrong = CheckSum::from_data(b"other-bytes", CheckSumMethod::Blake3);
+    peer_db.add_chunk(&wrong, data).unwrap();
+    assert!(!local_client.prefetch_chunk_blocking(&wrong));
+    assert!(!local_db.has_chunk(&wrong).unwrap());
+
     local_shutdown.shutdown();
     peer_shutdown.shutdown();
     local_handle.join().unwrap();

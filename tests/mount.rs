@@ -377,7 +377,7 @@ fn nydus_directory_entries_match_lookup_and_getattr() -> io::Result<()> {
 
 #[test]
 #[ignore = "requires nydus-image v2.4.0"]
-fn v6_shared_chunks_require_verified_plaintext() {
+fn v6_uses_authenticated_keys_and_trusts_local_data() {
     let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
     let root = tempfile::tempdir().unwrap();
     fs::create_dir(root.path().join("chunks")).unwrap();
@@ -404,7 +404,7 @@ fn v6_shared_chunks_require_verified_plaintext() {
     drop(image);
     assert!(
         db.has_chunk(&checksum).unwrap(),
-        "a partial read backfills the verified whole chunk"
+        "a partial read backfills the whole chunk"
     );
 
     // A different blob contains the same chunk. Damage just its uncompressed
@@ -424,16 +424,29 @@ fn v6_shared_chunks_require_verified_plaintext() {
     let image = open(&boot, &cfg);
     assert_eq!(read_range(&image, 0, 1000, usize::MAX).unwrap(), expected);
     drop(image);
-    let image = NydusImage::new(&boot, &cfg, "", None, None).unwrap();
-    assert!(read_range(&image, 0, 10, usize::MAX).is_err());
-    drop(image);
 
-    // Existing databases can contain invalid values under a valid digest.
-    fs::create_dir(root.path().join("other-chunks")).unwrap();
-    let other_db = Arc::new(ChunkDB::new(root.path().join("other-chunks")).unwrap());
-    other_db
-        .add_chunk(&checksum, vec![0; expected.len()])
-        .unwrap();
+    // As in v5, a local miss uses the backend bytes under the metadata key.
+    let mut changed = expected.to_vec();
+    changed[0] ^= 1;
+    let chunks = tempfile::tempdir_in(&root).unwrap();
+    let other_db = Arc::new(ChunkDB::new(chunks.path()).unwrap());
+    let image = NydusImage::new(
+        &boot,
+        &cfg,
+        "",
+        Some((other_db.clone(), index.clone())),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_range(&image, 0, 10, usize::MAX).unwrap(),
+        &changed[..10]
+    );
+    drop(image);
+    assert_eq!(other_db.get_chunk(&checksum).unwrap().unwrap(), changed);
+
+    // Read the first (unchanged) image through the same DB. A local hit
+    // returns the mapped range even if its contents differ from the origin.
     let image = NydusImage::new(
         first.path().join("artifacts/bootstrap"),
         first.path().join("backend.json"),
@@ -442,10 +455,40 @@ fn v6_shared_chunks_require_verified_plaintext() {
         None,
     )
     .unwrap();
-    assert_eq!(
-        read_range(&image, 4, 9, usize::MAX).unwrap(),
-        &expected[4..13]
+    assert_eq!(read_range(&image, 0, 9, usize::MAX).unwrap(), &changed[..9]);
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
+fn v6_rejects_a_damaged_digest_table_before_backfill() {
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let data = b"v6 metadata test";
+    let key = CheckSum::from_data(data, CheckSumMethod::Blake3);
+    let (boot, cfg) = build_nydus_fixture(
+        &tool,
+        &root,
+        data,
+        &["--fs-version", "6", "--features", "blob-toc"],
     );
+    let blob = boot.parent().unwrap().join(&fixture_blobs(&root)[0]);
+    let mut bytes = fs::read(&blob).unwrap();
+    let digest = blake3::hash(data);
+    let pos = bytes
+        .windows(32)
+        .position(|v| v == digest.as_bytes())
+        .unwrap();
+    bytes[pos] ^= 1;
+    fs::write(blob, bytes).unwrap();
+
+    let chunks = tempfile::tempdir_in(&root).unwrap();
+    let index = tempfile::tempdir_in(&root).unwrap();
+    let db = Arc::new(ChunkDB::new(chunks.path()).unwrap());
+    let index = Arc::new(IndexDB::open(index.path()).unwrap());
+    let image = NydusImage::new(&boot, &cfg, "", Some((db.clone(), index)), None).unwrap();
+    assert!(read_range(&image, 0, 4, usize::MAX).is_err());
+    drop(image);
+    assert!(!db.has_chunk(&key).unwrap());
 }
 
 #[test]
