@@ -402,7 +402,11 @@ fn test_invalidate_and_refetch() {
     assert_eq!(cache.b.fetch_count.load(Relaxed), 1);
     assert_eq!(*cache.b.fetched_chunks.lock().unwrap(), vec![1]);
 
+    assert!(cache.is_cached(offset, buffer.len()));
+    assert!(!cache.is_cached(CHUNK_SIZE - 1, 2));
+    assert!(!cache.is_cached(2 * CHUNK_SIZE - 1, 2));
     cache.invalidate_chunk(1).unwrap();
+    assert!(!cache.is_cached(offset, buffer.len()));
 
     let mut raw_file = File::open(&env.cache_path).unwrap();
     raw_file

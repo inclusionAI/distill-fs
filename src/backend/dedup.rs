@@ -658,6 +658,10 @@ impl SyncWorker {
 }
 
 impl Backend for DedupReader {
+    fn is_cached(&self, off: usize, len: usize) -> bool {
+        self.core.b.is_cached(off, len)
+    }
+
     fn size(&self) -> u64 {
         self.core.b.size()
     }

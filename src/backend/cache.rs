@@ -382,19 +382,23 @@ impl<B: Backend> Cache<B> {
         self.in_flight_ios.lock().unwrap().remove(&chunk_idx);
     }
 
+    fn bitmap_byte(&self, idx: usize) -> &AtomicU8 {
+        let byte = idx / 8;
+        assert!(byte < self.bitmap.len);
+        // The mapping outlives this reference. All accesses use atomic bytes.
+        unsafe { AtomicU8::from_ptr(self.bitmap.base().add(byte)) }
+    }
+
     fn fetch_data(&self, off: usize, len: usize) -> CacheResult<()> {
         if len == 0 {
             return Ok(());
         }
         let first_chunk_idx = off / CHUNK_SIZE;
         let last_chunk_idx = (off + len - 1) / CHUNK_SIZE;
-        let bitmap_data = self.bitmap.as_mut_slice();
         let raw_data = self.raw.as_mut_slice();
         'next_chunk: for idx in first_chunk_idx..=last_chunk_idx {
-            let bit_at = idx / 8;
             let bit_shift = idx % 8;
-            let raw_ptr: *mut u8 = &mut bitmap_data[bit_at] as *mut u8;
-            let atomic_ref: &AtomicU8 = unsafe { &*(raw_ptr as *const AtomicU8) };
+            let atomic_ref = self.bitmap_byte(idx);
             loop {
                 if atomic_ref.load(Acquire) & (1_u8 << bit_shift) != 0 {
                     continue 'next_chunk;
@@ -471,6 +475,15 @@ impl<B: Backend> Cache<B> {
 }
 
 impl<B: Backend> Backend for Cache<B> {
+    fn is_cached(&self, off: usize, len: usize) -> bool {
+        if len == 0 || off.saturating_add(len) > self.size() as usize {
+            return false;
+        }
+        let _guard = self.drop_lock.read().unwrap();
+        (off / CHUNK_SIZE..=(off + len - 1) / CHUNK_SIZE)
+            .all(|idx| self.bitmap_byte(idx).load(Acquire) & (1 << (idx % 8)) != 0)
+    }
+
     fn size(&self) -> u64 {
         self.b.size()
     }
@@ -501,11 +514,8 @@ impl<B: Backend> BackendEx for Cache<B> {
         if (chunk_id * CHUNK_SIZE) >= self.size() as usize {
             return Ok(());
         }
-        let bitmap_data = self.bitmap.as_mut_slice();
-        let bit_at = chunk_id / 8;
         let bit_shift = chunk_id % 8;
-        let raw_ptr: *mut u8 = &mut bitmap_data[bit_at] as *mut u8;
-        let atomic_ref: &AtomicU8 = unsafe { &*(raw_ptr as *const AtomicU8) };
+        let atomic_ref = self.bitmap_byte(chunk_id);
         if (atomic_ref.load(Acquire) & (1_u8 << bit_shift)) == 0 {
             return Ok(());
         }
