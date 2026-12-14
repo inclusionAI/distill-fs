@@ -427,7 +427,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc;
 
 struct ChunkBatch {
-    chunks: Vec<(CheckSum, Vec<u8>)>,
+    chunks: Vec<(CheckSum, Arc<Vec<u8>>)>,
     deadline: Option<Instant>,
     #[cfg(target_os = "linux")]
     // Drop the payloads before returning their reservations.
@@ -682,7 +682,7 @@ impl WriterThread {
 
     fn do_add_chunks_sub_batch(
         &self,
-        batch: &[(CheckSum, Vec<u8>)],
+        batch: &[(CheckSum, Arc<Vec<u8>>)],
         deadline: Option<Instant>,
     ) -> anyhow::Result<()> {
         let check_deadline = || {
@@ -941,7 +941,10 @@ impl ChunkDB {
 
     pub fn add_chunks(&self, chunks: Vec<(CheckSum, Vec<u8>)>) -> anyhow::Result<()> {
         self.submit_chunks(ChunkBatch {
-            chunks,
+            chunks: chunks
+                .into_iter()
+                .map(|(cs, data)| (cs, Arc::new(data)))
+                .collect(),
             deadline: None,
             #[cfg(target_os = "linux")]
             _permits: Vec::new(),
@@ -956,7 +959,7 @@ impl ChunkDB {
     #[cfg(target_os = "linux")]
     pub(crate) fn add_cache_chunks(
         &self,
-        chunks: Vec<(CheckSum, Vec<u8>)>,
+        chunks: Vec<(CheckSum, Arc<Vec<u8>>)>,
         permits: Vec<CacheWritePermit>,
         deadline: Instant,
     ) -> anyhow::Result<()> {

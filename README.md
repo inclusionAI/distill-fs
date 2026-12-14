@@ -57,8 +57,13 @@ RAFS images. The current implementation combines:
   tarfs/ZRan, separate metadata and external blobs are unsupported.
 - With dedup enabled, v6 shares plaintext across images only for blobs whose
   bootstrap authenticates the inline chunk-digest table through its blob ToC.
-  It verifies each complete logical chunk before serving a shared hit or adding
-  a new entry. Other v6 blobs use only their blob-specific filecache.
+  Other v6 blobs use only their blob-specific filecache.
+- RAFS v5 and v6 trust the configured blob backend and local caches. They use
+  the metadata digest as a key without rehashing the payload on local hits,
+  backend reads or backfill. Corrupt bytes can be returned and shared across
+  images. Use a shared ChunkDB only with trusted data sources and writers.
+  Peer prefetch verifies the received bytes against the requested digest
+  before inserting them into the local DB.
 - `gc-chunk --dry-run` only skips deletion. It does not print a deletion plan.
 
 ## Build
@@ -379,8 +384,18 @@ For RAFS v5:
 
 For RAFS v6, the Nydus blob device resolves each requested range across
 logical chunks and data blobs. It handles filecache I/O and decompression.
-Shared ChunkDB entries use the digest algorithm and logical chunk boundaries
-of each eligible blob. Raw-image dedup uses fixed 4 MiB chunks.
+With dedup enabled and authenticated digests, concurrent reads can share a
+decoded chunk. Each mount retains up to 16 recent chunks (8 MiB total).
+On first access to an eligible blob, the reader loads its ToC and digest
+table from the backend. It authenticates the metadata once and keeps
+32 bytes of digest data per logical chunk for the life of the mount.
+An ordinary shared cold miss reads directly into the buffer
+queued for ChunkDB backfill, avoiding a second copy in the blob filecache.
+Existing filecache hits, batched chunks and reads without a backfill
+reservation still use the Nydus blob device.
+A shared hit copies only the requested range from the mapped ChunkDB value.
+
+Raw-image dedup uses fixed 4 MiB chunks.
 
 ## Backend Configuration
 

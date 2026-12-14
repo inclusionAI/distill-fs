@@ -98,7 +98,7 @@ const MAP_FULL_RETRY_DELAY: Duration = Duration::from_secs(5);
 #[cfg(target_os = "linux")]
 struct ChunkStoreRequest {
     checksum: CheckSum,
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     deadline: Instant,
     permit: CacheWritePermit,
 }
@@ -215,7 +215,12 @@ impl NydusImage {
         let reader = if sb.meta.is_v6() {
             #[cfg(target_os = "linux")]
             {
-                NydusReader::V6(v6::V6Reader::new(&sb, config, cache_dir)?)
+                NydusReader::V6(v6::V6Reader::new(
+                    &sb,
+                    config,
+                    cache_dir,
+                    chunk_db.is_some(),
+                )?)
             }
             #[cfg(not(target_os = "linux"))]
             return Err(io::Error::new(ErrorKind::Unsupported, "RAFS v6 requires Linux").into());
@@ -315,12 +320,12 @@ impl NydusImage {
 }
 
 #[cfg(target_os = "linux")]
-fn chunk_checksum(chunk: &dyn BlobChunkInfo, blob: &BlobInfo) -> io::Result<CheckSum> {
+fn chunk_checksum(digest: &[u8], blob: &BlobInfo) -> io::Result<CheckSum> {
     let method = match blob.digester() {
         DigestAlgorithm::Blake3 => CheckSumMethod::Blake3,
         DigestAlgorithm::Sha256 => CheckSumMethod::Sha256,
     };
-    CheckSum::new(chunk.chunk_id().as_ref(), method)
+    CheckSum::new(digest, method)
 }
 
 impl V5Reader {
@@ -443,11 +448,12 @@ impl V5Reader {
 
 impl NydusImage {
     #[cfg(target_os = "linux")]
-    fn store_chunk_bg(&self, cs: CheckSum, data: Vec<u8>) {
+    fn store_chunk_bg(&self, cs: CheckSum, data: Arc<Vec<u8>>, reserved: Option<CacheWritePermit>) {
         let (Some(tx), Some(budget)) = (&self.store_tx, &self.store_budget) else {
             return;
         };
-        let message = if let Some(permit) = budget.try_reserve(data.capacity()) {
+        let message = if let Some(permit) = reserved.or_else(|| budget.try_reserve(data.capacity()))
+        {
             let req = ChunkStoreRequest {
                 checksum: cs,
                 data,
@@ -612,7 +618,7 @@ impl NydusImage {
             ));
         }
         let wanted = (*remaining).min(chunk_uncompressed - chunk_offset);
-        let cs = chunk_checksum(chunk_info.as_ref(), &blob)?;
+        let cs = chunk_checksum(chunk_info.chunk_id().as_ref(), &blob)?;
 
         if let Some(n) = self.read_from_chunkdb(&cs, chunk_offset, wanted, w)? {
             *total += n;
@@ -641,7 +647,7 @@ impl NydusImage {
         *total += n;
         *remaining -= n;
         if data.len() == chunk_uncompressed {
-            self.store_chunk_bg(cs, data);
+            self.store_chunk_bg(cs, Arc::new(data), None);
         }
         Ok(())
     }
@@ -915,7 +921,7 @@ mod tests {
             let permit = budget.try_reserve(data.capacity()).unwrap();
             tx.send(ChunkStoreRequest {
                 checksum,
-                data,
+                data: Arc::new(data),
                 deadline,
                 permit,
             })
