@@ -2048,6 +2048,11 @@ impl PeerClient {
         self.runtime.block_on(self.health_check(peer))
     }
 
+    async fn fetch_verified(&self, checksum: &CheckSum) -> Option<Vec<u8>> {
+        let data = self.fetch_chunk(checksum).await?;
+        (CheckSum::from_data(&data, checksum.method) == *checksum).then_some(data)
+    }
+
     pub async fn fetch_chunk(&self, checksum: &CheckSum) -> Option<Vec<u8>> {
         let begin_total = Instant::now();
         let (peers, source) = self.candidate_peers(checksum).await;
@@ -2343,21 +2348,51 @@ impl LocalChunkClient {
             .await
     }
 
+    // A slow foreground read closes its session on timeout. Keep it separate
+    // from registration and legacy prefetch, but reuse the Tokio runtime.
+    pub(crate) fn read_client(&self, timeout: Duration) -> Self {
+        Self::new(
+            self.runtime.clone(),
+            &self.socket_path,
+            timeout.min(self.timeout),
+        )
+    }
+
+    /// Only the Unix server may consult peers on GetChunk. Older servers
+    /// simply return a local miss, in which case RAFS reads the origin.
+    pub(crate) fn read_chunk_blocking(&self, checksum: &CheckSum, len: usize) -> Option<Vec<u8>> {
+        if len > MAX_CHUNK_PAYLOAD_SIZE || self.breaker.should_reject() {
+            return None;
+        }
+        self.runtime
+            .block_on(self.request("get_chunk", MessageType::GetChunk, checksum))
+            .filter(|data| data.len() == len)
+    }
+
     async fn control_request(
         &self,
         op: &'static str,
         message_type: MessageType,
         checksum: &CheckSum,
     ) -> bool {
+        self.request(op, message_type, checksum).await.is_some()
+    }
+
+    async fn request(
+        &self,
+        op: &'static str,
+        message_type: MessageType,
+        checksum: &CheckSum,
+    ) -> Option<Vec<u8>> {
         if self.breaker.should_reject() {
             self.metrics.record_request(op, "circuit_open", 0.0);
-            return false;
+            return None;
         }
         let begin = Instant::now();
-        let result = self.send_control(message_type, checksum).await;
+        let result = self.send_request(message_type, checksum).await;
         let status = match &result {
-            Ok(true) => "hit",
-            Ok(false) => "miss",
+            Ok(Some(_)) => "hit",
+            Ok(None) => "miss",
             Err(err) if err.kind() == ErrorKind::TimedOut => "timeout",
             Err(_) => "error",
         };
@@ -2368,7 +2403,7 @@ impl LocalChunkClient {
         } else {
             self.breaker.record_failure();
         }
-        matches!(result, Ok(true))
+        result.ok().flatten()
     }
 
     async fn control_batch_request(
@@ -2399,11 +2434,11 @@ impl LocalChunkClient {
         matches!(result, Ok(true))
     }
 
-    async fn send_control(
+    async fn send_request(
         &self,
         message_type: MessageType,
         checksum: &CheckSum,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Option<Vec<u8>>> {
         let session = match timeout(
             self.timeout,
             self.pool.acquire(|| async {
@@ -2430,8 +2465,8 @@ impl LocalChunkClient {
         self.pool.prune().await;
         let response = response?;
         match response.status {
-            STATUS_HIT => Ok(true),
-            STATUS_MISS => Ok(false),
+            STATUS_HIT => Ok(Some(response.payload)),
+            STATUS_MISS => Ok(None),
             _ => Err(io::Error::other("local chunk server returned error")),
         }
     }
@@ -2790,29 +2825,50 @@ struct GetRequest<'a> {
 }
 
 impl GetRequest<'_> {
-    fn action(&self) -> ResponseAction {
+    async fn action(&self) -> ResponseAction {
         let begin = Instant::now();
-        match self.request.ensure_full_chunk() {
-            Ok(()) => ResponseAction::GetChunk {
-                request_id: self.request.request_id,
-                checksum: self.request.checksum,
-            },
-            Err(err) => {
-                debug!(err = debug(err), "invalid get request");
-                self.ctx.metrics.record_request(
-                    "get_chunk",
-                    "error",
-                    self.ctx.transport,
-                    begin.elapsed().as_secs_f64() * 1000.0,
-                    0,
-                );
-                ResponseAction::Immediate(WireResponse {
-                    request_id: self.request.request_id,
-                    status: STATUS_ERROR,
-                    payload: Vec::new(),
-                })
+        let request_id = self.request.request_id;
+        let checksum = self.request.checksum;
+        let (status, label, payload) = if let Err(err) = self.request.ensure_full_chunk() {
+            debug!(err = debug(err), "invalid get request");
+            (STATUS_ERROR, "error", Vec::new())
+        } else {
+            // TCP reads must stay local. Only a mount on the Unix socket can
+            // ask this server to fetch bytes from another node.
+            let Some(peer) = self
+                .ctx
+                .peer_client
+                .filter(|_| self.ctx.transport == "unix")
+            else {
+                return ResponseAction::GetChunk {
+                    request_id,
+                    checksum,
+                };
+            };
+            if !matches!(self.ctx.chunk_db.has_chunk(&checksum), Ok(false)) {
+                return ResponseAction::GetChunk {
+                    request_id,
+                    checksum,
+                };
             }
-        }
+            // The mount owns bounded backfill. Do not wait for an LMDB writer.
+            match peer.fetch_verified(&checksum).await {
+                Some(data) => (STATUS_HIT, "hit", data),
+                None => (STATUS_MISS, "miss", Vec::new()),
+            }
+        };
+        self.ctx.metrics.record_request(
+            "get_chunk",
+            label,
+            self.ctx.transport,
+            begin.elapsed().as_secs_f64() * 1000.0,
+            payload.len(),
+        );
+        ResponseAction::Immediate(WireResponse {
+            request_id,
+            status,
+            payload,
+        })
     }
 }
 
@@ -2862,13 +2918,9 @@ impl PrefetchRequest<'_> {
         let Some(peer_client) = ctx.peer_client else {
             return Ok(false);
         };
-        let Some(data) = peer_client.fetch_chunk(&request.checksum).await else {
+        let Some(data) = peer_client.fetch_verified(&request.checksum).await else {
             return Ok(false);
         };
-        let data_cs = CheckSum::from_data(&data, request.checksum.method);
-        if data_cs != request.checksum {
-            return Ok(false);
-        }
         block_in_place(|| ctx.chunk_db.add_chunk(&request.checksum, data))?;
         Ok(true)
     }
@@ -3207,7 +3259,7 @@ impl RequestHandler {
     async fn process_request(ctx: &RequestContext<'_>, inbound: InboundRequest) -> ResponseAction {
         let request = &inbound.request;
         match request.message_type {
-            MessageType::GetChunk => GetRequest { ctx, request }.action(),
+            MessageType::GetChunk => GetRequest { ctx, request }.action().await,
             MessageType::PrefetchChunk => {
                 ResponseAction::Immediate(PrefetchRequest { ctx, request }.process().await)
             }
