@@ -742,9 +742,36 @@ impl WriterThread {
                     }
                 }
                 Ok(false) | Err(heed::Error::Mdb(MdbError::MapFull)) if deadline.is_some() => {
+                    // Estimate all distinct payloads on an empty map.
+                    // Eviction can remove keys this batch already hits.
+                    let stat = {
+                        let txn = self.env.read_txn()?;
+                        self.data_db.stat(&txn)?
+                    };
                     let size = self.env.info().map_size;
-                    if batch.iter().all(|(_, data)| data.len() < size - size / 10) {
-                        maintenance::request_trim(&self.env)?;
+                    let page = stat.page_size as usize;
+                    // Reserve a leaf per tree. LMDB stores a 16-byte header
+                    // on the first overflow page of each large value.
+                    const OVERFLOW_HEADER: usize = 16;
+                    let budget = (size - size / 10).saturating_sub(3 * page);
+                    let mut seen = HashSet::new();
+                    let mut bytes = 0usize;
+                    let cacheable = batch.iter().all(|(cs, data)| {
+                        let len = (data.len() + OVERFLOW_HEADER).next_multiple_of(page);
+                        if seen.insert(CheckSumOnDisk::from(*cs)) {
+                            bytes = bytes.saturating_add(len);
+                        }
+                        len < budget
+                    });
+                    if cacheable {
+                        if batch.len() > 1 && (bytes >= budget || stat.entries == 0) {
+                            let (first, rest) = batch.split_at(batch.len() / 2);
+                            self.do_add_chunks_sub_batch(first, deadline)?;
+                            return self.do_add_chunks_sub_batch(rest, deadline);
+                        }
+                        if stat.entries > 0 {
+                            maintenance::request_trim(&self.env)?;
+                        }
                     }
                     if let Err(e) = result {
                         return Err(e.into());
@@ -1487,15 +1514,17 @@ impl GcWorker {
         if db.index_incomplete()? {
             db.repair_index()
                 .map_err(|err| err.context("rebuild ChunkDB eviction index"))?;
+            if db.only_orphans()? {
+                // Continue from the committed repair cursor on the next pass.
+                return Ok(());
+            }
         }
         let expired = self.chunk_db.gc_expired(self.expire_after)?;
         self.unregister_chunks(&expired.checksums);
         info!(expired = expired.removed, "GC expired chunks completed.");
         if pressure || self.usage_ratio()? >= self.high_watermark {
-            if !pressure {
-                db.begin_trim()?;
-            }
-            self.trim(false)?;
+            let requested = !pressure && db.begin_trim()?;
+            self.trim(requested)?;
             db.finish_trim()?;
         } else if expired.removed > 0 {
             maintenance::finish_reclaim(&db.env)?;
@@ -1512,20 +1541,35 @@ impl GcWorker {
             let txn = db.env.read_txn()?;
             db.data_db.stat(&txn)?.entries
         };
+        // A nearly full legacy map can run out of pages just recording
+        // the free list for a large delete. Retire one payload first and
+        // advance the transaction ID before rebuilding the index.
+        let mut bootstrap = remaining > 0 && db.index_incomplete()?;
         let mut stalled = 0;
         while usage > self.low_watermark || (requested && remaining > 0) {
+            if remaining == 0 && db.only_orphans()? {
+                break;
+            }
             anyhow::ensure!(
                 remaining > 0,
                 "ChunkDB GC exhausted the initial eviction budget"
             );
-            let batch = if usage <= self.low_watermark {
+            let batch = if bootstrap || usage <= self.low_watermark {
                 1
             } else {
-                GC_BATCH
+                // Recheck pressure before a single batch drains a small cache.
+                GC_BATCH.min((remaining / 2).max(1))
             };
             let removed = self.chunk_db.gc_lru(batch)?;
-            requested &= removed.removed == 0;
             self.unregister_chunks(&removed.checksums);
+            if requested && removed.removed > 0 {
+                db.finish_forced_eviction()?;
+                requested = false;
+            }
+            if bootstrap && removed.removed > 0 {
+                maintenance::finish_reclaim(&db.env)?;
+                bootstrap = false;
+            }
             let next = self.usage_ratio()?;
             remaining = remaining.saturating_sub(removed.removed);
             if removed.removed == 0 && next >= usage {
@@ -1539,6 +1583,12 @@ impl GcWorker {
                 stalled = 0;
             }
             usage = next;
+        }
+        if requested {
+            let txn = db.env.read_txn()?;
+            if db.data_db.is_empty(&txn)? {
+                db.finish_forced_eviction()?;
+            }
         }
         Ok(())
     }

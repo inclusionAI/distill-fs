@@ -10,6 +10,7 @@ const DONE: &[u8] = b"done";
 const REPAIR_BATCHES_PER_PASS: usize = 256;
 const REQUEST: &str = ".trim-requested";
 const PENDING: &str = ".trim-pending";
+const FORCED: &str = ".trim-forced";
 
 // Keep pressure signals outside LMDB: even a completely full map must be
 // able to request GC without waiting on the writer a second time.
@@ -21,10 +22,10 @@ fn mark(path: &Path, name: &str) -> io::Result<()> {
     }
 }
 
-fn clear(path: &Path, name: &str) -> io::Result<bool> {
+fn clear(path: &Path, name: &str) -> io::Result<()> {
     match fs::remove_file(path.join(name)) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -44,23 +45,52 @@ pub(super) fn initialize_empty(env: &Env<WithoutTls>, txn: &mut RwTxn<'_>) -> he
 // mutation advances the transaction ID even if GC emptied all three trees.
 pub(super) fn finish_reclaim(env: &Env<WithoutTls>) -> heed::Result<()> {
     let mut txn = slow_write_txn(env, "ChunkDB::finish_reclaim")?;
-    let state = env.create_database::<Bytes, Bytes>(&mut txn, Some(STATE))?;
-    let generation = txn.id().to_be_bytes();
-    state.put(&mut txn, b"last_gc", &generation)?;
+    // A legacy map may have room to create the database descriptor in
+    // the main tree, but no spare page for the first record. Creating
+    // the descriptor alone is a real commit in that case.
+    match env.open_database::<Bytes, Bytes>(&txn, Some(STATE))? {
+        None => {
+            env.create_database::<Bytes, Bytes>(&mut txn, Some(STATE))?;
+        }
+        Some(state) => {
+            let generation = txn.id().to_be_bytes();
+            state.put(&mut txn, b"last_gc", &generation)?;
+        }
+    }
     txn.commit()
 }
 
 impl ChunkDB {
     pub(super) fn trim_pending(&self) -> io::Result<bool> {
         let path = self.env.path();
-        Ok(path.join(REQUEST).try_exists()? || path.join(PENDING).try_exists()?)
+        Ok(path.join(REQUEST).try_exists()?
+            || path.join(PENDING).try_exists()?
+            || path.join(FORCED).try_exists()?)
     }
 
     pub(super) fn begin_trim(&self) -> io::Result<bool> {
         // Claim existing requests before evicting. New requests during the
         // pass survive completion, as does PENDING if this process dies.
-        mark(self.env.path(), PENDING)?;
-        clear(self.env.path(), REQUEST)
+        let path = self.env.path();
+        mark(path, PENDING)?;
+        if path.join(FORCED).try_exists()? {
+            return Ok(true);
+        }
+        match fs::rename(path.join(REQUEST), path.join(FORCED)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => path.join(FORCED).try_exists(),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn finish_forced_eviction(&self) -> io::Result<()> {
+        clear(self.env.path(), FORCED)
+    }
+
+    pub(super) fn only_orphans(&self) -> heed::Result<bool> {
+        let txn = self.env.read_txn()?;
+        Ok(self.data_db.is_empty(&txn)?
+            && (!self.access_db.is_empty(&txn)? || !self.access_index.is_empty(&txn)?))
     }
 
     pub(super) fn finish_trim(&self) -> anyhow::Result<()> {
