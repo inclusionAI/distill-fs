@@ -968,56 +968,71 @@ fn recently_indexed_hit_does_not_wait_for_the_writer_on_shutdown() {
 }
 
 #[test]
-fn pressure_preserves_headroom_and_gc_reaches_low_water() {
-    let dir = TempDir::new().unwrap();
-    let gc = GcWorker::new_with_local_client(dir.path(), Some(32 << 20), None).unwrap();
-    let db = &gc.chunk_db;
-    let mut rejected = false;
-    for batch in 0..512u32 {
-        let chunks = (0..16)
-            .map(|i| {
-                let data = (batch * 16 + i).to_le_bytes().repeat(1024);
-                (
-                    CheckSum::from_data(&data, CheckSumMethod::Blake3),
-                    Arc::new(data),
-                )
-            })
-            .collect();
-        if let Err(err) =
-            db.add_cache_chunks(chunks, vec![], Instant::now() + Duration::from_secs(10))
-        {
-            assert_eq!(
-                err.downcast_ref::<io::Error>().unwrap().kind(),
-                ErrorKind::WouldBlock
-            );
-            rejected = true;
-            break;
+fn gc_resumes_and_accepts_the_same_size_without_a_small_write() -> anyhow::Result<()> {
+    for (kib, count, interrupted) in [(8192, 7, false), (8192, 7, true), (6656, 5, false)] {
+        let dir = TempDir::new()?;
+        let open = || GcWorker::new_with_local_client(dir.path(), Some(kib << 10), None);
+        let gc = open()?;
+        let db = &gc.chunk_db;
+        let put = |db: &ChunkDB, n| {
+            let data = vec![n; 1 << 20];
+            let cs = CheckSum::from_data(&data, CheckSumMethod::Blake3);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            db.add_cache_chunks(vec![(cs, Arc::new(data))], vec![], deadline)
+                .map(|_| cs)
+        };
+        for n in 0..count {
+            put(db, n)?;
         }
+        if interrupted {
+            db.begin_trim()?;
+            db.gc_lru(1)?;
+        } else if count == 5 {
+            let err = put(db, count).unwrap_err();
+            assert_eq!(err.downcast::<io::Error>()?.kind(), ErrorKind::WouldBlock);
+        }
+        drop(gc);
+        let gc = open()?;
+        let db = &gc.chunk_db;
+        if interrupted || count == 5 {
+            assert!((0.70..0.80).contains(&gc.usage_ratio()?));
+            assert_eq!(db.get_stats()?["chunks"]["trim_pending"], true);
+        }
+        gc.run(false)?;
+        assert!(gc.usage_ratio()? <= GC_LOW_WATERMARK && !db.trim_pending()?);
+        assert_eq!(db.get_chunk(&put(db, count)?)?, Some(vec![count; 1 << 20]));
     }
-    assert!(rejected);
-    assert!((0.80..0.91).contains(&gc.usage_ratio().unwrap()));
-    gc.run(false).unwrap();
-    assert!(gc.usage_ratio().unwrap() <= GC_LOW_WATERMARK);
-    let cs = CheckSum::from_data(b"new", CheckSumMethod::Blake3);
-    db.add_chunk(&cs, b"new".to_vec()).unwrap();
-    assert!(db.has_chunk(&cs).unwrap());
+    Ok(())
 }
 
 #[test]
-fn gc_reclaims_unindexed_legacy_chunks() {
-    let dir = TempDir::new().unwrap();
-    let gc = GcWorker::new_with_local_client(dir.path(), Some(5 << 20), None).unwrap();
+fn repair_legacy_membership_after_restart() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let open = || GcWorker::new_with_local_client(dir.path(), Some(5 << 20), None);
+    let gc = open()?;
     let db = &gc.chunk_db;
-    let mut txn = db.env.write_txn().unwrap();
+    let mut txn = db.env.write_txn()?;
+    let key = |data: &[u8]| CheckSumOnDisk::from(CheckSum::from_data(data, CheckSumMethod::Blake3));
+    let (live, orphan, now) = (key(b"a"), key(b"b"), now_epoch_secs());
+    db.data_db.put(&mut txn, &live, b"a")?;
+    ChunkDB::update_access(&db.access_db, &db.access_index, &mut txn, &orphan, now)?;
+    txn.commit()?;
+    assert_eq!(db.get_stats()?["chunks"]["index_incomplete"], true);
+    assert!(!db.repair_batch()?);
+    drop(gc);
+    let gc = open()?;
+    gc.run(false)?;
+    let db = &gc.chunk_db;
+    let mut txn = db.env.write_txn()?;
+    assert!(db.access_db.get(&txn, &live)?.is_some());
+    assert!(db.access_db.get(&txn, &orphan)?.is_none());
     for i in 0..410u32 {
         let data = i.to_le_bytes().repeat(2048);
-        let cs = CheckSum::from_data(&data, CheckSumMethod::Blake3);
-        db.data_db.put(&mut txn, &cs.into(), &data).unwrap();
+        db.data_db.put(&mut txn, &key(&data), &data)?;
     }
-    txn.commit().unwrap();
-    assert!(gc.usage_ratio().unwrap() > 0.95);
-    assert!(db.index_incomplete().unwrap());
-    gc.run(false).unwrap();
-    assert!(!db.index_incomplete().unwrap());
-    assert!(gc.usage_ratio().unwrap() <= GC_LOW_WATERMARK);
+    txn.commit()?;
+    assert!(gc.usage_ratio()? > 0.95 && db.index_incomplete()?);
+    gc.run(false)?;
+    assert!(!db.index_incomplete()? && gc.usage_ratio()? <= GC_LOW_WATERMARK);
+    Ok(())
 }

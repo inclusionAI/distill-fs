@@ -304,6 +304,7 @@ impl Drop for ProcessIOGuard {
 #[derive(Debug)]
 pub struct Cache<B> {
     raw: MmapInner,
+    refillable: bool,
     bitmap: MmapInner,
     drop_lock: RwLock<()>,
     in_flight_ios: Mutex<BTreeMap<usize, Arc<InFlightIO>>>,
@@ -326,17 +327,18 @@ impl Cache<EmptyBackend> {
             .truncate(false)
             .open(bitmap_path)?;
         bitmap_file.set_len(bitmap_file_size(meta.len()))?;
-        let c = Self::raw(file, bitmap_file, EmptyBackend(meta.len()))?;
+        let c = Self::raw(file, bitmap_file, EmptyBackend(meta.len()), false)?;
         c.fetch_data(0, meta.len() as usize)?;
         Ok(c)
     }
 }
 
 impl<B: Backend> Cache<B> {
-    fn raw(raw_file: File, bitmap_file: File, b: B) -> CacheResult<Self> {
+    fn raw(raw_file: File, bitmap_file: File, b: B, refillable: bool) -> CacheResult<Self> {
         let meter = global::meter("distill_fs.cache");
         Ok(Self {
             raw: MmapInner::new(raw_file)?,
+            refillable,
             bitmap: MmapInner::new(bitmap_file)?,
             drop_lock: Default::default(),
             in_flight_ios: Mutex::new(BTreeMap::new()),
@@ -364,7 +366,7 @@ impl<B: Backend> Cache<B> {
             .truncate(false)
             .open(bitmap_path)?;
         bitmap_file.set_len(bitmap_file_size(b.size()))?;
-        Self::raw(raw_file, bitmap_file, b)
+        Self::raw(raw_file, bitmap_file, b, true)
     }
 
     fn register_or_wait_inflight_io(&self, chunk_idx: usize) -> (Arc<InFlightIO>, bool) {
@@ -510,6 +512,11 @@ impl<B: Backend> Backend for Cache<B> {
 
 impl<B: Backend> BackendEx for Cache<B> {
     fn invalidate_chunk(&self, chunk_id: usize) -> std::io::Result<()> {
+        // Local raw ranges are the source of truth. EmptyBackend cannot
+        // refill a punched hole after ChunkDB eviction or a remount.
+        if !self.refillable {
+            return Ok(());
+        }
         let _guard = self.drop_lock.write().unwrap();
         if (chunk_id * CHUNK_SIZE) >= self.size() as usize {
             return Ok(());

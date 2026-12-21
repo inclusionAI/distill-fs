@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 mod capacity;
+mod maintenance;
 pub use capacity::parse_chunk_db_size;
 
 pub const CHUNK_DB_NAME: &str = "data";
@@ -414,7 +415,6 @@ type ChunkAccessIndexDb = Database<AccessKey, Bytes>;
 pub struct ChunkDB {
     env: Env<WithoutTls>,
     data_db: ChunkDataDb,
-    #[cfg_attr(not(test), allow(dead_code))]
     access_db: ChunkAccessDb,
     access_index: ChunkAccessIndexDb,
     #[allow(dead_code)] // cloned into WriterThread during construction
@@ -702,6 +702,12 @@ impl WriterThread {
                 if self.at_capacity(&wtxn)? {
                     return Ok(false);
                 }
+                if self.data_db.is_empty(&wtxn)?
+                    && self.access_db.is_empty(&wtxn)?
+                    && self.access_index.is_empty(&wtxn)?
+                {
+                    maintenance::initialize_empty(&self.env, &mut wtxn)?;
+                }
                 for (cs, data) in batch {
                     let key = CheckSumOnDisk::from(*cs);
                     self.data_db
@@ -735,13 +741,21 @@ impl WriterThread {
                         return Err(heed::Error::Mdb(MdbError::MapFull).into());
                     }
                 }
-                Ok(false) => {
+                Ok(false) | Err(heed::Error::Mdb(MdbError::MapFull)) if deadline.is_some() => {
+                    let size = self.env.info().map_size;
+                    if batch.iter().all(|(_, data)| data.len() < size - size / 10) {
+                        maintenance::request_trim(&self.env)?;
+                    }
+                    if let Err(e) = result {
+                        return Err(e.into());
+                    }
                     return Err(io::Error::new(
                         ErrorKind::WouldBlock,
                         "ChunkDB GC headroom reserved",
                     )
-                    .into())
+                    .into());
                 }
+                Ok(false) => return Err(heed::Error::Mdb(MdbError::MapFull).into()),
                 Err(e) => return Err(e.into()),
             }
         }
@@ -815,6 +829,9 @@ impl WriterThread {
                     "Failed to unregister chunks from index during MapFull GC."
                 );
             }
+        }
+        if removed > 0 {
+            maintenance::finish_reclaim(&self.env)?;
         }
         Ok(removed)
     }
@@ -1298,50 +1315,6 @@ impl ChunkDB {
         self.writer_channel.enqueue_access(cs);
     }
 
-    fn index_incomplete(&self) -> heed::Result<bool> {
-        let txn = self.env.read_txn()?;
-        Ok(self.access_index.stat(&txn)?.entries < self.data_db.stat(&txn)?.entries)
-    }
-
-    // The time-ordered index is derived from the per-chunk access timestamps.
-    // Rebuild missing entries in short transactions, including after process exit.
-    fn repair_index(&self) -> anyhow::Result<()> {
-        let mut cursor = None;
-        // The most recent GC commit can still pin the previous snapshot.
-        // Start with one key, then expand as LMDB can reuse retired pages.
-        let mut size = 1;
-        loop {
-            let batch = self.next_chunk_batch(cursor, size)?;
-            if batch.is_empty() {
-                return Ok(());
-            }
-            cursor = batch.last().copied();
-            size = (size * 2).min(GC_BATCH);
-            let mut txn = slow_write_txn(&self.env, "ChunkDB::repair_index")?;
-            for cs in batch {
-                let key = CheckSumOnDisk::from(cs);
-                if self.data_db.get(&txn, &key)?.is_none() {
-                    continue;
-                }
-                if let Some(time) = self.access_db.get(&txn, &key)? {
-                    let entry = AccessKey::new(time.secs, key);
-                    if self.access_index.get(&txn, &entry)?.is_none() {
-                        self.access_index.put(&mut txn, &entry, &[])?;
-                    }
-                } else {
-                    Self::update_access(
-                        &self.access_db,
-                        &self.access_index,
-                        &mut txn,
-                        &key,
-                        now_epoch_secs(),
-                    )?;
-                }
-            }
-            txn.commit()?;
-        }
-    }
-
     /// Get lightweight statistics about the ChunkDB without full database traversal.
     /// Returns JSON-formatted statistics including storage usage and chunk count.
     pub fn get_stats(&self) -> anyhow::Result<Value> {
@@ -1356,6 +1329,7 @@ impl ChunkDB {
             0.0
         };
 
+        let index_incomplete = self.index_incomplete()?;
         // Create read transaction for database queries
         let rtxn = self.env.read_txn()?;
 
@@ -1388,7 +1362,8 @@ impl ChunkDB {
             },
             "chunks": {
                 "total_count": total_chunks,
-                "index_incomplete": self.access_index.stat(&rtxn)?.entries < data_stat.entries,
+                "index_incomplete": index_incomplete,
+                "trim_pending": self.trim_pending()?,
             },
             "access_time": {
                 "oldest_epoch_secs": oldest_access,
@@ -1488,9 +1463,11 @@ impl GcWorker {
             return Ok(());
         }
         // Under pressure prioritize reclaiming space over scanning expired entries.
-        let pressure = self.usage_ratio()? >= self.high_watermark;
+        let db = &self.chunk_db;
+        let pressure = db.trim_pending()? || self.usage_ratio()? >= self.high_watermark;
         if pressure {
-            if let Err(err) = self.trim() {
+            let requested = db.begin_trim()?;
+            if let Err(err) = self.trim(requested) {
                 if !matches!(
                     err.downcast_ref::<heed::Error>(),
                     Some(heed::Error::Mdb(MdbError::MapFull))
@@ -1500,29 +1477,33 @@ impl GcWorker {
                 // Legacy maps may lack the pages for even one three-tree delete.
                 // Release ONLY the derived LRU index, preserving data and timestamps.
                 // LMDB aborts atomically if even this transaction cannot commit.
-                let db = &self.chunk_db;
                 let mut txn = slow_write_txn(&db.env, "GcWorker::release_index")?;
                 db.access_index.clear(&mut txn)?;
                 txn.commit()?;
                 warn!("Released ChunkDB eviction index after MapFull, retrying GC.");
-                self.trim()?;
+                self.trim(requested)?;
             }
         }
-        if self.chunk_db.index_incomplete()? {
-            self.chunk_db
-                .repair_index()
+        if db.index_incomplete()? {
+            db.repair_index()
                 .map_err(|err| err.context("rebuild ChunkDB eviction index"))?;
         }
         let expired = self.chunk_db.gc_expired(self.expire_after)?;
         self.unregister_chunks(&expired.checksums);
         info!(expired = expired.removed, "GC expired chunks completed.");
         if pressure || self.usage_ratio()? >= self.high_watermark {
-            self.trim()?;
+            if !pressure {
+                db.begin_trim()?;
+            }
+            self.trim(false)?;
+            db.finish_trim()?;
+        } else if expired.removed > 0 {
+            maintenance::finish_reclaim(&db.env)?;
         }
         Ok(())
     }
 
-    fn trim(&self) -> anyhow::Result<()> {
+    fn trim(&self, mut requested: bool) -> anyhow::Result<()> {
         let mut usage = self.usage_ratio()?;
         // A small deletion can retire keys without freeing an entire page.
         // Bound the pass even when concurrent writers replace every eviction.
@@ -1532,12 +1513,18 @@ impl GcWorker {
             db.data_db.stat(&txn)?.entries
         };
         let mut stalled = 0;
-        while usage > self.low_watermark {
+        while usage > self.low_watermark || (requested && remaining > 0) {
             anyhow::ensure!(
                 remaining > 0,
                 "ChunkDB GC exhausted the initial eviction budget"
             );
-            let removed = self.chunk_db.gc_lru(GC_BATCH)?;
+            let batch = if usage <= self.low_watermark {
+                1
+            } else {
+                GC_BATCH
+            };
+            let removed = self.chunk_db.gc_lru(batch)?;
+            requested &= removed.removed == 0;
             self.unregister_chunks(&removed.checksums);
             let next = self.usage_ratio()?;
             remaining = remaining.saturating_sub(removed.removed);

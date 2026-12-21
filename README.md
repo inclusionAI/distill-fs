@@ -346,9 +346,10 @@ Useful options:
 Current GC behavior:
 
 - delete chunks whose access time is older than 24 hours
-- at 80% usage, evict the least recently used chunks in batches down to 70%
+- at 80% usage, evict the least recently used chunks in batches down to 70%. Run GC whenever `chunks.trim_pending` is set, even below 80%. A rejected backfill or interrupted trim leaves a request in the shared cache directory.
+- preserve the original bytes of local raw files. Only invalidate ranges that a backing store can refill.
 - reserve the last 10% of live-page capacity for maintenance. Optional backfill can be skipped and explicit writes retry after bounded eviction.
-- retry smaller deletion batches on map exhaustion. If a single eviction still fails, release only the derived time index and rebuild it after reclamation. Monitor `chunks.index_incomplete` for interrupted repairs. If the recovery transaction itself cannot commit, check for long-lived readers and retry GC before considering a drained cache replacement.
+- retry smaller deletion batches on map exhaustion. If a single eviction still fails, release only the derived time index and rebuild it after reclamation. Run GC while `chunks.index_incomplete` is set. Each invocation checks up to 256 batches of 128 keys and persists progress across restarts. If the recovery transaction itself cannot commit, check for long-lived readers and retry GC before considering a drained cache replacement.
 
 Run GC:
 
