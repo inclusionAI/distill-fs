@@ -55,12 +55,10 @@ RAFS images. The current implementation combines:
   each mount creates a temporary filecache and removes it on graceful shutdown.
   Native digest-named blobs and batched chunks are supported. Encryption,
   tarfs/ZRan, separate metadata and external blobs are unsupported.
-- On Nydus shutdown, the CLI joins the FUSE workers, signals cancellation
-  of pending cache updates and detaches the backfill and ChunkDB writer
-  threads without waiting for them. If the mount exits immediately after
-  a read, a chunk may remain uncached and need to be fetched again on a
-  later read. Library callers still wait for backfill when dropping a
-  `NydusImage`.
+- On graceful shutdown, the CLI joins the FUSE workers and drains queued
+  backfill and ChunkDB writes. Existing admission and expiration limits still
+  apply. A competing LMDB writer can delay process exit. Supervisors should
+  reap the process asynchronously and enforce their own shutdown timeout.
 - With dedup enabled, v6 shares plaintext across images only for blobs whose
   bootstrap authenticates the inline chunk-digest table through its blob ToC.
   Other v6 blobs use only their blob-specific filecache.

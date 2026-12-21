@@ -122,9 +122,6 @@ impl ChunkStoreWorker {
         let mut retry_after = None;
 
         while let Ok(req) = self.rx.recv() {
-            if self.chunk_db.mount_stopping() {
-                break;
-            }
             if retry_after.is_some_and(|deadline| Instant::now() < deadline) {
                 continue;
             }
@@ -140,9 +137,6 @@ impl ChunkStoreWorker {
                 .map(|req| ((req.checksum, req.data), req.permit))
                 .unzip();
             if let Err(e) = self.chunk_db.add_cache_chunks(chunks, permits, deadline) {
-                if self.chunk_db.mount_stopping() {
-                    break;
-                }
                 if matches!(
                     e.downcast_ref::<heed::Error>(),
                     Some(heed::Error::Mdb(heed::MdbError::MapFull))
@@ -192,8 +186,6 @@ pub struct NydusImage {
     store_tx: Option<SyncSender<ChunkStoreRequest>>,
     #[cfg(target_os = "linux")]
     store_worker: Option<thread::JoinHandle<()>>,
-    #[cfg(target_os = "linux")]
-    mount_process: bool,
     #[cfg(target_os = "linux")]
     store_dropped_count: AtomicU64,
     #[cfg(target_os = "linux")]
@@ -306,8 +298,6 @@ impl NydusImage {
             #[cfg(target_os = "linux")]
             store_worker,
             #[cfg(target_os = "linux")]
-            mount_process: false,
-            #[cfg(target_os = "linux")]
             store_dropped_count: AtomicU64::new(0),
             #[cfg(target_os = "linux")]
             store_warn_limiter: RateLimitedLog::new(5),
@@ -316,12 +306,6 @@ impl NydusImage {
             i_time,
             metrics: FsReadMetrics::new("nydus"),
         })
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn for_mount_process(mut self) -> Self {
-        self.mount_process = true;
-        self
     }
 
     #[cfg(target_os = "linux")]
@@ -944,16 +928,10 @@ impl fuse_backend_rs::api::filesystem::FileSystem for NydusImage {
 #[cfg(target_os = "linux")]
 impl Drop for NydusImage {
     fn drop(&mut self) {
-        if self.mount_process {
-            if let Some(db) = &self.chunk_db {
-                db.begin_mount_shutdown();
-            }
-        }
+        // Close the producer before joining so the last batch reaches ChunkDB.
         drop(self.store_tx.take());
-        if !self.mount_process {
-            if let Some(handle) = self.store_worker.take() {
-                let _ = handle.join();
-            }
+        if let Some(handle) = self.store_worker.take() {
+            let _ = handle.join();
         }
     }
 }

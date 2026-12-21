@@ -119,7 +119,7 @@ fn cache_backfill_expires_while_waiting_for_writer_lock() {
 }
 
 #[test]
-fn mount_shutdown_cancels_backfill_after_lock_acquisition() {
+fn queued_backfill_completes_when_writer_lock_is_released() {
     let dir = TempDir::new().unwrap();
     let db = ChunkDB::new(dir.path()).unwrap();
     let data = vec![1; 1024];
@@ -137,20 +137,11 @@ fn mount_shutdown_cancels_backfill_after_lock_acquisition() {
         reply,
     });
     started.recv_timeout(Duration::from_secs(5)).unwrap();
-    db.begin_mount_shutdown();
     drop(held);
-    let err = result
+    result
         .recv_timeout(Duration::from_secs(5))
         .unwrap()
-        .unwrap_err();
-    assert_eq!(
-        err.downcast_ref::<io::Error>().unwrap().kind(),
-        ErrorKind::Interrupted
-    );
-    assert!(!db.has_chunk(&cs).unwrap());
-
-    // Explicit writes retain their usual completion semantics.
-    db.add_chunks(vec![(cs, data)]).unwrap();
+        .unwrap();
     assert!(db.has_chunk(&cs).unwrap());
 }
 

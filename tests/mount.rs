@@ -408,14 +408,12 @@ fn nydus_sigterm_with_busy_writer(scenario: CacheScenario) {
         .status()
         .unwrap()
         .success());
-    assert!(mount.wait_for_exit().success());
-    assert!(!mnt.path().join("hello.txt").exists());
+    // Release the competing writer before waiting for the mount to drain.
     drop(held);
     drop(env);
-    let db = open();
-    assert_eq!(db.has_chunk(&checksum).unwrap(), cache_hit);
-    db.add_chunk(&checksum, expected.to_vec()).unwrap();
-    assert!(db.has_chunk(&checksum).unwrap());
+    assert!(mount.wait_for_exit().success());
+    assert!(!mnt.path().join("hello.txt").exists());
+    assert!(open().has_chunk(&checksum).unwrap());
 }
 
 fn fixture_blobs(temp: &tempfile::TempDir) -> Vec<String> {

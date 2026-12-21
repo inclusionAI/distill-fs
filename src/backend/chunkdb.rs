@@ -34,7 +34,6 @@ use std::fmt::{Display, Formatter};
 use std::io::{self, ErrorKind, Write};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -465,7 +464,6 @@ struct WriteQueue {
 struct WriterChannel {
     inner: Mutex<WriteQueue>,
     cond: Condvar,
-    mount_stopping: AtomicBool,
     #[cfg(test)]
     before_batch_write_txn: Mutex<Option<mpsc::Sender<()>>>,
 }
@@ -475,7 +473,6 @@ impl Default for WriterChannel {
         Self {
             inner: Mutex::new(WriteQueue::default()),
             cond: Condvar::new(),
-            mount_stopping: AtomicBool::new(false),
             #[cfg(test)]
             before_batch_write_txn: Mutex::new(None),
         }
@@ -624,14 +621,8 @@ impl WriterThread {
     }
 
     fn commit_access_batch(&self, batch: &[CheckSumOnDisk], now: u64) {
-        if self.channel.mount_stopping.load(Relaxed) {
-            return;
-        }
         match slow_write_txn(&self.env, "WriterThread::access_update") {
             Ok(mut wtxn) => {
-                if self.channel.mount_stopping.load(Relaxed) {
-                    return;
-                }
                 for cs in batch {
                     if let Err(e) = ChunkDB::update_access(
                         &self.access_db,
@@ -695,12 +686,6 @@ impl WriterThread {
         deadline: Option<Instant>,
     ) -> anyhow::Result<()> {
         let check_deadline = || {
-            if deadline.is_some() && self.channel.mount_stopping.load(Relaxed) {
-                return Err(io::Error::new(
-                    ErrorKind::Interrupted,
-                    "Mount shutting down",
-                ));
-            }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(io::Error::new(
                     ErrorKind::TimedOut,
@@ -924,16 +909,6 @@ impl ChunkDB {
             t.elapsed()
         );
         Ok((data_db, access_db, access_index))
-    }
-
-    // Only the single-mount CLI can cancel work for this entire writer.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn begin_mount_shutdown(&self) {
-        self.writer_channel.mount_stopping.store(true, Relaxed);
-    }
-
-    pub(crate) fn mount_stopping(&self) -> bool {
-        self.writer_channel.mount_stopping.load(Relaxed)
     }
 
     pub fn clear_stale_readers(&self) -> anyhow::Result<usize> {
@@ -1474,12 +1449,8 @@ impl Drop for ChunkDB {
             q.stop = true;
         }
         self.writer_channel.cond.notify_one();
-        // The writer owns its LMDB environment and may still be waiting for
-        // another process, even when no backfill worker was started.
-        if !self.mount_stopping() {
-            if let Some(handle) = self.writer_handle.take() {
-                let _ = handle.join();
-            }
+        if let Some(handle) = self.writer_handle.take() {
+            let _ = handle.join();
         }
     }
 }

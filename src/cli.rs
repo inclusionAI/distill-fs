@@ -520,8 +520,6 @@ pub fn run() -> anyhow::Result<()> {
                         .with_origin_verification(fs_opts.verify_rafs_origin);
                     info!("NydusImage::new took {:?}", t.elapsed());
 
-                    #[cfg(target_os = "linux")]
-                    let fs = fs.for_mount_process();
                     mount_fs(fs, &fs_opts.mountpoint, fs_opts.fuse_worker_num)
                 }
             };
