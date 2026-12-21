@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{CacheWritePermit, CheckSum, NydusImage, ZeroCopyWriter};
+use super::{CheckSum, NydusImage, ZeroCopyWriter};
 use once_cell::sync::OnceCell;
 use std::collections::VecDeque;
 use std::io;
@@ -27,10 +27,10 @@ impl NydusImage {
         range: Range<usize>,
         writer: &mut dyn ZeroCopyWriter,
         cached: impl FnOnce() -> io::Result<bool>,
-        load: impl FnOnce(bool) -> io::Result<(Vec<u8>, Option<CacheWritePermit>)>,
+        load: impl FnOnce() -> io::Result<Vec<u8>>,
     ) -> io::Result<usize> {
         if self.chunk_db.is_none() || checksum.raw == [0; 32] {
-            let (data, _) = load(false)?;
+            let data = load()?;
             return writer.write(&data[range]);
         }
         let chunk = self.recent.entry(checksum, whole);
@@ -42,16 +42,14 @@ impl NydusImage {
         }
         // Coalesce peer and origin reads without holding the cache lock during I/O.
         let data = chunk.data.get_or_try_init(|| -> io::Result<_> {
-            let local = cached()?;
-            let peer = self
-                .peer
-                .as_ref()
-                .filter(|_| !local)
-                .and_then(|client| client.read_chunk_blocking(&checksum, whole));
-            let (data, permit) = match peer {
-                Some(data) => (data, None),
+            let peer = match &self.peer {
+                Some(client) if !cached()? => client.read_chunk_blocking(&checksum, whole),
+                _ => None,
+            };
+            let data = match peer {
+                Some(data) => data,
                 None => {
-                    let (data, permit) = load(local)?;
+                    let data = load()?;
                     if self.verify_origin && CheckSum::from_data(&data, checksum.method) != checksum
                     {
                         return Err(io::Error::new(
@@ -59,11 +57,11 @@ impl NydusImage {
                             "RAFS chunk digest mismatch",
                         ));
                     }
-                    (data, permit)
+                    data
                 }
             };
             let data = Arc::new(data);
-            self.store_chunk_bg(checksum, data.clone(), permit);
+            self.store_chunk_bg(checksum, data.clone());
             Ok(data)
         })?;
         writer.write(&data[range])

@@ -421,10 +421,10 @@ decoded chunk. Each mount retains up to 16 recent chunks (8 MiB total).
 On first access to an eligible blob, the reader loads its ToC and digest
 table from the backend. It authenticates the metadata once and keeps
 32 bytes of digest data per logical chunk for the life of the mount.
-An ordinary shared cold miss reads directly into the buffer
-queued for ChunkDB backfill, avoiding a second copy in the blob filecache.
-Existing filecache hits, batched chunks and reads without a backfill
-reservation still use the Nydus blob device.
+On a shared miss, the Nydus blob device merges nearby reads with a 512 KiB
+batch target and retains the data in its filecache. A subsequent mount can
+reuse those bytes even if asynchronous ChunkDB backfill did not finish.
+This can store data in both caches.
 A shared hit copies only the requested range from the mapped ChunkDB value.
 
 Raw-image dedup uses fixed 4 MiB chunks.

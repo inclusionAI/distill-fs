@@ -507,12 +507,11 @@ impl V5Reader {
 
 impl NydusImage {
     #[cfg(target_os = "linux")]
-    fn store_chunk_bg(&self, cs: CheckSum, data: Arc<Vec<u8>>, reserved: Option<CacheWritePermit>) {
+    fn store_chunk_bg(&self, cs: CheckSum, data: Arc<Vec<u8>>) {
         let (Some(tx), Some(budget)) = (&self.store_tx, &self.store_budget) else {
             return;
         };
-        let message = if let Some(permit) = reserved.or_else(|| budget.try_reserve(data.capacity()))
-        {
+        let message = if let Some(permit) = budget.try_reserve(data.capacity()) {
             let req = ChunkStoreRequest {
                 checksum: cs,
                 data,
@@ -691,7 +690,7 @@ impl NydusImage {
             chunk_offset..chunk_offset + wanted,
             w,
             || Ok(reader.is_cached(chunk_info.as_ref(), &blob)),
-            |_| {
+            || {
                 let data = reader.read_chunk_data(chunk_info.as_ref(), &blob)?;
                 if data.len() != chunk_uncompressed {
                     return Err(io::Error::new(
@@ -699,7 +698,7 @@ impl NydusImage {
                         "invalid RAFS v5 chunk length",
                     ));
                 }
-                Ok((data, None))
+                Ok(data)
             },
         )?;
         *total += n;

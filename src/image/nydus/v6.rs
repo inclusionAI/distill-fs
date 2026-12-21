@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{CacheWritePermit, NydusImage};
+use super::NydusImage;
 use crate::backend::chunkdb::CheckSum;
 use fuse_backend_rs::api::filesystem::ZeroCopyWriter;
 use fuse_backend_rs::file_buf::FileVolatileSlice;
@@ -192,6 +192,13 @@ impl V6Reader {
             }),
             ..Default::default()
         });
+        // Merge nearby misses without fetching a full MiB for small, sparse reads.
+        if dedup && blobs.iter().any(|blob| trusted_chunk_digests(blob)) {
+            config
+                .rafs
+                .get_or_insert_with(Default::default)
+                .user_io_batch_size = 512 * 1024;
+        }
         let config = Arc::new(config);
         let device = BlobDevice::new(&config, &blobs)?;
         let mut shared_blobs = HashMap::new();
@@ -286,42 +293,26 @@ impl V6Reader {
             start..end as usize,
             writer,
             || blob.cache.get_chunk_map().is_ready(&desc.chunkinfo),
-            |cached| self.load_chunk(image, blob.cache.as_ref(), desc, cached),
+            || self.load_chunk(desc),
         )
     }
 
-    fn load_chunk(
-        &self,
-        image: &NydusImage,
-        cache: &dyn BlobCache,
-        desc: &BlobIoDesc,
-        cached: bool,
-    ) -> io::Result<(Vec<u8>, Option<CacheWritePermit>)> {
+    // Keep Nydus range merging and persistent filecache coverage on a shared miss.
+    fn load_chunk(&self, desc: &BlobIoDesc) -> io::Result<Vec<u8>> {
         let whole = desc.chunkinfo.uncompressed_size();
         let mut data = vec![0; whole as usize];
-        // Bypass the blob filecache only if we have room for backfill.
-        // Under pressure, let Nydus cache the read and try the queue again
-        // after I/O. Keep existing filecache hits and batches on the device.
-        let reserved = match &image.store_budget {
-            Some(budget) if !cache.is_batch() && !cached => budget.try_reserve(data.capacity()),
-            _ => None,
-        };
-        if reserved.is_some() {
-            cache.read_chunk_from_backend(&desc.chunkinfo, &mut data)?;
-        } else {
-            let mut full = desc.clone();
-            full.offset = 0;
-            full.size = whole;
-            let mut io = BlobIoVec::new(desc.blob.clone());
-            io.push(full);
-            if self.device.read_to(&mut ChunkBuffer(&mut data), &mut io)? != data.len() {
-                return Err(io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "short RAFS v6 chunk",
-                ));
-            }
+        let mut full = desc.clone();
+        full.offset = 0;
+        full.size = whole;
+        let mut io = BlobIoVec::new(desc.blob.clone());
+        io.push(full);
+        if self.device.read_to(&mut ChunkBuffer(&mut data), &mut io)? != data.len() {
+            return Err(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "short RAFS v6 chunk",
+            ));
         }
-        Ok((data, reserved))
+        Ok(data)
     }
 }
 
