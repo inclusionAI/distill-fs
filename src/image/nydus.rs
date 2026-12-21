@@ -532,14 +532,20 @@ impl NydusImage {
     fn read_from_chunkdb(
         &self,
         cs: &CheckSum,
-        start: usize,
-        len: usize,
+        whole: usize,
+        range: std::ops::Range<usize>,
         w: &mut dyn ZeroCopyWriter,
     ) -> io::Result<Option<usize>> {
         if let Some(chunk_db) = &self.chunk_db {
-            match chunk_db.with_chunk_range(cs, start, len, |slice| w.write(slice)) {
-                Ok(Some(n)) => Ok(Some(n)),
-                Ok(None) => Ok(None),
+            // A writer failure must never trigger an origin read and a second write.
+            match chunk_db.with_checked_chunk_range(
+                cs,
+                range.start,
+                range.len(),
+                Some(whole),
+                |slice| Ok(w.write(slice)),
+            ) {
+                Ok(result) => result.transpose(),
                 Err(e) => {
                     warn!(err = debug(e), "Failed to read chunk from chunkdb.");
                     Ok(None)

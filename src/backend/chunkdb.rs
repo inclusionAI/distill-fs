@@ -1064,13 +1064,28 @@ impl ChunkDB {
     where
         F: FnOnce(&[u8]) -> io::Result<T>,
     {
+        self.with_checked_chunk_range(cs, start, len, None, f)
+    }
+
+    pub(crate) fn with_checked_chunk_range<F, T>(
+        &self,
+        cs: &CheckSum,
+        start: usize,
+        len: usize,
+        expected_len: Option<usize>,
+        f: F,
+    ) -> anyhow::Result<Option<T>>
+    where
+        F: FnOnce(&[u8]) -> io::Result<T>,
+    {
         let begin = Instant::now();
         let rtxn = self.env.read_txn()?;
         let cs_on_disk = CheckSumOnDisk::from(*cs);
         let result = match self.data_db.get(&rtxn, &cs_on_disk)? {
             Some(b) => {
-                let end = start + len;
-                if end > b.len() {
+                if expected_len.is_some_and(|whole| whole != b.len())
+                    || start.checked_add(len).is_none_or(|end| end > b.len())
+                {
                     let err =
                         Err(io::Error::new(ErrorKind::InvalidData, "Chunk range invalid").into());
                     drop(rtxn);
@@ -1078,7 +1093,7 @@ impl ChunkDB {
                         .record_get("error", begin.elapsed().as_secs_f64() * 1000.0, 0);
                     return err;
                 }
-                let res = f(&b[start..end])?;
+                let res = f(&b[start..start + len])?;
                 drop(rtxn);
                 self.enqueue_access_update(cs_on_disk);
                 Ok(Some((res, len)))

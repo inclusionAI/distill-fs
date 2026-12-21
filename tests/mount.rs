@@ -33,13 +33,20 @@ fn init_tracing() {
         .try_init();
 }
 
+#[derive(Default)]
 struct VecWriter {
+    calls: usize,
+    fail_first: bool,
     data: Vec<u8>,
     limit: usize,
 }
 
 impl Write for VecWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.calls += 1;
+        if self.fail_first && self.calls == 1 {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
         let n = buf.len().min(self.available_bytes());
         self.data.extend_from_slice(&buf[..n]);
         Ok(n)
@@ -261,6 +268,7 @@ fn nydus_direct_reads_file() {
     let mut writer = VecWriter {
         data: Vec::new(),
         limit: usize::MAX,
+        ..Default::default()
     };
     let n = image
         .read(
@@ -424,10 +432,73 @@ fn read_range(image: &NydusImage, offset: u64, len: u32, limit: usize) -> io::Re
     let mut writer = VecWriter {
         data: Vec::new(),
         limit,
+        ..Default::default()
     };
     let n = image.read(&ctx, entry.inode, 0, &mut writer, len, offset, None, 0)?;
     assert_eq!(n, writer.data.len());
     Ok(writer.data)
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
+fn rafs_db_hit_preserves_writer_error() {
+    check_db_read(None);
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
+fn rafs_db_hit_rejects_short_and_long_values() {
+    for len in [512 << 10, (1 << 20) + 1] {
+        check_db_read(Some(len));
+    }
+}
+
+fn check_db_read(bad_len: Option<usize>) {
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let expected = vec![42; 1 << 20];
+    let key = CheckSum::from_data(&expected, CheckSumMethod::Blake3);
+    for version in ["5", "6"] {
+        let root = tempfile::tempdir().unwrap();
+        let chunks = tempfile::tempdir_in(&root).unwrap();
+        let index = tempfile::tempdir_in(&root).unwrap();
+        let db = Arc::new(ChunkDB::new(chunks.path()).unwrap());
+        let index = Arc::new(IndexDB::open(index.path()).unwrap());
+        let mut options = vec![
+            "--fs-version",
+            version,
+            "--digester",
+            "blake3",
+            "--chunk-size",
+            "0x100000",
+        ];
+        if version == "6" {
+            options.extend(["--features", "blob-toc"]);
+        }
+        let (boot, cfg) = build_nydus_fixture(&tool, &root, &expected, &options);
+        let image = NydusImage::new(&boot, &cfg, "", Some((db.clone(), index)), None).unwrap();
+        if let Some(len) = bad_len {
+            // The requested prefix fits in both malformed values.
+            db.add_chunk(&key, vec![17; len]).unwrap();
+            assert_eq!(
+                read_range(&image, 0, 4096, 4096).unwrap(),
+                &expected[..4096]
+            );
+        } else {
+            db.add_chunk(&key, expected.clone()).unwrap();
+            let ctx = Context::new();
+            let entry = image
+                .lookup(&ctx, fuse_backend_rs::abi::fuse_abi::ROOT_ID, c"hello.txt")
+                .unwrap();
+            let mut writer = VecWriter {
+                limit: 4096,
+                fail_first: true,
+                ..Default::default()
+            };
+            let result = image.read(&ctx, entry.inode, 0, &mut writer, 4096, 0, None, 0);
+            assert_eq!(writer.calls, 1);
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EIO));
+        }
+    }
 }
 
 #[test]

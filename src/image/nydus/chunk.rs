@@ -37,7 +37,7 @@ impl NydusImage {
         if let Some(data) = chunk.data.get() {
             return writer.write(&data[range]);
         }
-        if let Some(n) = self.read_from_chunkdb(&checksum, range.start, range.len(), writer)? {
+        if let Some(n) = self.read_from_chunkdb(&checksum, whole, range.clone(), writer)? {
             return Ok(n);
         }
         // Coalesce peer and origin reads without holding the cache lock during I/O.
