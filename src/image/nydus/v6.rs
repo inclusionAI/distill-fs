@@ -29,8 +29,8 @@ use nydus_utils::digest::DigestData;
 use once_cell::sync::OnceCell;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, ErrorKind, Write};
-use std::path::Path;
+use std::io::{self, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
 use tracing::info;
@@ -47,6 +47,7 @@ pub(super) struct V6Reader {
 struct SharedBlob {
     cache: Arc<dyn BlobCache>,
     digests: OnceCell<Vec<u8>>,
+    dir: PathBuf,
 }
 
 impl SharedBlob {
@@ -67,13 +68,14 @@ impl SharedBlob {
     fn load_digests(&self, blob: &BlobInfo) -> io::Result<Vec<u8>> {
         let reader = self.cache.reader();
         let size = u64::from(blob.blob_toc_size());
-        let offset = reader
-            .blob_size()
-            .map_err(|e| io::Error::other(e.to_string()))?
+        let offset = blob
+            .compressed_size()
             .checked_sub(size)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid RAFS blob ToC size"))?;
         let location = TocLocation::with_digest(offset, size, (*blob.blob_toc_digest()).into());
-        let toc = TocEntryList::read_from_blob::<io::Sink>(reader, None, &location)?;
+        let base = self.dir.join(blob.blob_id());
+        let toc =
+            TocEntryList::read_from_cache_file(base.with_extension("toc"), reader, &location)?;
         let entry = toc
             .get_entry(TOC_ENTRY_BLOB_DIGEST)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "missing RAFS digest table"))?;
@@ -87,6 +89,18 @@ impl SharedBlob {
             ));
         }
         let mut raw = vec![0; entry.compressed_size() as usize];
+        let mut digests = vec![0; len];
+        let path = base.with_extension("digests");
+        // Authenticate cached metadata as well as freshly downloaded bytes.
+        if fs::File::open(&path)
+            .and_then(|mut f| f.read_exact(&mut raw))
+            .is_ok()
+            && entry
+                .extract_from_buf(&raw, &mut digests.as_mut_slice())
+                .is_ok()
+        {
+            return Ok(digests);
+        }
         if reader
             .read_all(&mut raw, entry.compressed_offset())
             .map_err(|e| io::Error::other(e.to_string()))?
@@ -97,9 +111,13 @@ impl SharedBlob {
                 "short RAFS digest table",
             ));
         }
-        // Nydus verifies the table against the authenticated ToC here.
-        let mut digests = vec![0; len];
         entry.extract_from_buf(&raw, &mut digests.as_mut_slice())?;
+        // Publish only complete tables. A cache write failure need not fail the read.
+        if let Ok(mut file) = tempfile::NamedTempFile::new_in(&self.dir) {
+            if file.write_all(&raw).is_ok() {
+                let _ = file.persist(path);
+            }
+        }
         Ok(digests)
     }
 }
@@ -209,6 +227,7 @@ impl V6Reader {
                     SharedBlob {
                         cache: BLOB_FACTORY.new_blob_cache(&config, blob)?,
                         digests: OnceCell::new(),
+                        dir: dir.clone(),
                     },
                 );
             }

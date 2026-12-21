@@ -748,6 +748,55 @@ fn v6_uses_authenticated_keys_and_trusts_local_data() {
 
 #[test]
 #[ignore = "requires nydus-image v2.4.0"]
+fn v6_reuses_and_repairs_cached_metadata() {
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let data = b"cached RAFS v6 metadata";
+    let (boot, cfg) = build_nydus_fixture(
+        &tool,
+        &root,
+        data,
+        &["--fs-version", "6", "--features", "blob-toc"],
+    );
+    let cache = tempfile::tempdir_in(&root).unwrap();
+    let read = || {
+        // A new ChunkDB on every mount forces reuse of the Nydus filecache.
+        let chunks = tempfile::tempdir_in(&root).unwrap();
+        let index = tempfile::tempdir_in(&root).unwrap();
+        let db = Arc::new(ChunkDB::new(chunks.path()).unwrap());
+        let index = Arc::new(IndexDB::open(index.path()).unwrap());
+        let image = NydusImage::new(
+            &boot,
+            &cfg,
+            cache.path().to_str().unwrap(),
+            Some((db, index)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(read_range(&image, 0, 100, usize::MAX).unwrap(), data);
+    };
+    read();
+    let id = &fixture_blobs(&root)[0];
+    let path = cache.path().join("rafs-v6").join(id);
+    let table = path.with_extension("digests");
+    let toc = path.with_extension("toc");
+    let digest = fs::read(&table).unwrap();
+    let header = fs::read(&toc).unwrap();
+    fs::write(&table, vec![0; digest.len()]).unwrap();
+    fs::write(&toc, vec![0; header.len()]).unwrap();
+    read();
+    assert_eq!(fs::read(table).unwrap(), digest);
+    assert_eq!(fs::read(toc).unwrap(), header);
+
+    // A same-size but unreadable origin must not be needed after remount.
+    let blob = boot.parent().unwrap().join(id);
+    let size = fs::metadata(&blob).unwrap().len();
+    fs::File::create(blob).unwrap().set_len(size).unwrap();
+    read();
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
 fn v6_rejects_a_damaged_digest_table_before_backfill() {
     let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
     let root = tempfile::tempdir().unwrap();

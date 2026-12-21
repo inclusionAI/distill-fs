@@ -418,9 +418,10 @@ For RAFS v6, the Nydus blob device resolves each requested range across
 logical chunks and data blobs. It handles filecache I/O and decompression.
 With dedup enabled and authenticated digests, concurrent reads can share a
 decoded chunk. Each mount retains up to 16 recent chunks (8 MiB total).
-On first access to an eligible blob, the reader loads its ToC and digest
-table from the backend. It authenticates the metadata once and keeps
-32 bytes of digest data per logical chunk for the life of the mount.
+On first access to an eligible blob, the reader authenticates the ToC and
+digest table and keeps 32 bytes per logical chunk for the mount. It reuses
+both metadata files across mounts with the same cache directory, checking
+them against the bootstrap and fetching missing or damaged data again.
 On a shared miss, the Nydus blob device merges nearby reads with a 512 KiB
 batch target and retains the data in its filecache. A subsequent mount can
 reuse those bytes even if asynchronous ChunkDB backfill did not finish.
