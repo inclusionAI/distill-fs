@@ -1,0 +1,37 @@
+README.md
+  s_08b92c9d155549::t_f00b95a3d765e9 297-298,300
+src/backend/cache.rs
+  s_08b92c9d155549::t_ada10b1424b907 307,330,337,341,369,502-506
+src/backend/chunkdb.rs
+  s_12eb77bd9ec1bc::t_65b68c21574d37 43,686-691,725-732,737,739,810-812,1276,1309-1310,1410-1411,1413-1414,1428,1431-1432,1439-1445,1450,1460,1465-1471
+src/backend/chunkdb/maintenance.rs
+  s_08b92c9d155549::t_349b182c8e48d0 1-160
+src/backend/chunkdb/tests.rs
+  s_08b92c9d155549::t_778f6bc11ee217 915-936,938-947,949,953-956,958-972,975,977-981
+tests/mount.rs
+  s_12eb77bd9ec1bc::t_6df27653fc9929 164-170,174-209,213
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "ff05282e4a0f4f58935426aa8bc33494b34f778d",
+  "prompts": {},
+  "sessions": {
+    "s_08b92c9d155549": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29723-9bdb-7450-aff4-136176fc870d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    },
+    "s_12eb77bd9ec1bc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f19-54fd-7f73-8c69-dc8ce5c94dcc",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  }
+}
