@@ -346,8 +346,9 @@ Useful options:
 Current GC behavior:
 
 - delete chunks whose access time is older than 24 hours
-- if LMDB usage is still above 90%, delete least-recently-used chunks in
-  batches until usage falls to 80% or no more candidates exist
+- at 80% usage, evict the least recently used chunks in batches down to 70%
+- reserve the last 10% of live-page capacity for maintenance. Optional backfill can be skipped and explicit writes retry after bounded eviction.
+- retry smaller deletion batches on map exhaustion. If a single eviction still fails, release only the derived time index and rebuild it after reclamation. Monitor `chunks.index_incomplete` for interrupted repairs. If the recovery transaction itself cannot commit, check for long-lived readers and retry GC before considering a drained cache replacement.
 
 Run GC:
 

@@ -966,3 +966,58 @@ fn recently_indexed_hit_does_not_wait_for_the_writer_on_shutdown() {
     shutdown.join().unwrap();
     result.expect("a recent hit should not need a write transaction");
 }
+
+#[test]
+fn pressure_preserves_headroom_and_gc_reaches_low_water() {
+    let dir = TempDir::new().unwrap();
+    let gc = GcWorker::new_with_local_client(dir.path(), Some(32 << 20), None).unwrap();
+    let db = &gc.chunk_db;
+    let mut rejected = false;
+    for batch in 0..512u32 {
+        let chunks = (0..16)
+            .map(|i| {
+                let data = (batch * 16 + i).to_le_bytes().repeat(1024);
+                (
+                    CheckSum::from_data(&data, CheckSumMethod::Blake3),
+                    Arc::new(data),
+                )
+            })
+            .collect();
+        if let Err(err) =
+            db.add_cache_chunks(chunks, vec![], Instant::now() + Duration::from_secs(10))
+        {
+            assert_eq!(
+                err.downcast_ref::<io::Error>().unwrap().kind(),
+                ErrorKind::WouldBlock
+            );
+            rejected = true;
+            break;
+        }
+    }
+    assert!(rejected);
+    assert!((0.80..0.91).contains(&gc.usage_ratio().unwrap()));
+    gc.run(false).unwrap();
+    assert!(gc.usage_ratio().unwrap() <= GC_LOW_WATERMARK);
+    let cs = CheckSum::from_data(b"new", CheckSumMethod::Blake3);
+    db.add_chunk(&cs, b"new".to_vec()).unwrap();
+    assert!(db.has_chunk(&cs).unwrap());
+}
+
+#[test]
+fn gc_reclaims_unindexed_legacy_chunks() {
+    let dir = TempDir::new().unwrap();
+    let gc = GcWorker::new_with_local_client(dir.path(), Some(5 << 20), None).unwrap();
+    let db = &gc.chunk_db;
+    let mut txn = db.env.write_txn().unwrap();
+    for i in 0..410u32 {
+        let data = i.to_le_bytes().repeat(2048);
+        let cs = CheckSum::from_data(&data, CheckSumMethod::Blake3);
+        db.data_db.put(&mut txn, &cs.into(), &data).unwrap();
+    }
+    txn.commit().unwrap();
+    assert!(gc.usage_ratio().unwrap() > 0.95);
+    assert!(db.index_incomplete().unwrap());
+    gc.run(false).unwrap();
+    assert!(!db.index_incomplete().unwrap());
+    assert!(gc.usage_ratio().unwrap() <= GC_LOW_WATERMARK);
+}

@@ -137,6 +137,12 @@ impl ChunkStoreWorker {
                 .map(|req| ((req.checksum, req.data), req.permit))
                 .unzip();
             if let Err(e) = self.chunk_db.add_cache_chunks(chunks, permits, deadline) {
+                if e.downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == ErrorKind::WouldBlock)
+                {
+                    retry_after = Some(Instant::now() + MAP_FULL_RETRY_DELAY);
+                    continue;
+                }
                 if matches!(
                     e.downcast_ref::<heed::Error>(),
                     Some(heed::Error::Mdb(heed::MdbError::MapFull))
