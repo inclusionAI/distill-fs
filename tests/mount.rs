@@ -692,6 +692,27 @@ fn v6_uses_authenticated_keys_and_trusts_local_data() {
     assert_eq!(read_range(&image, 0, 1000, usize::MAX).unwrap(), expected);
     drop(image);
 
+    // Reject damaged bytes before either the recent cache or ChunkDB sees them.
+    let checked = tempfile::tempdir_in(&root).unwrap();
+    let checked_db = Arc::new(ChunkDB::new(checked.path()).unwrap());
+    let image = NydusImage::new(
+        &boot,
+        &cfg,
+        "",
+        Some((checked_db.clone(), index.clone())),
+        None,
+    )
+    .unwrap()
+    .with_origin_verification(true);
+    for _ in 0..2 {
+        assert_eq!(
+            read_range(&image, 0, 10, usize::MAX).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+    drop(image);
+    assert!(!checked_db.has_chunk(&checksum).unwrap());
+
     // As in v5, a local miss uses the backend bytes under the metadata key.
     let mut changed = expected.to_vec();
     changed[0] ^= 1;

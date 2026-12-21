@@ -50,7 +50,17 @@ impl NydusImage {
                 .and_then(|client| client.read_chunk_blocking(&checksum, whole));
             let (data, permit) = match peer {
                 Some(data) => (data, None),
-                None => load(local)?,
+                None => {
+                    let (data, permit) = load(local)?;
+                    if self.verify_origin && CheckSum::from_data(&data, checksum.method) != checksum
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "RAFS chunk digest mismatch",
+                        ));
+                    }
+                    (data, permit)
+                }
             };
             let data = Arc::new(data);
             self.store_chunk_bg(checksum, data.clone(), permit);

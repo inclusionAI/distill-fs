@@ -111,6 +111,9 @@ struct FsOptions {
     /// Wait for a logical RAFS peer read in ms. Zero disables this lookup.
     #[arg(long, default_value_t = 25)]
     rafs_peer_timeout_ms: u64,
+    /// Check decoded backend data before sharing a RAFS chunk on a ChunkDB miss.
+    #[arg(long)]
+    verify_rafs_origin: bool,
     #[arg(long, default_value_t = DEFAULT_TOKIO_WORKER_THREADS)]
     tokio_worker_threads: usize,
     #[arg(long, default_value = "")]
@@ -512,8 +515,9 @@ pub fn run() -> anyhow::Result<()> {
                         local_chunk_client,
                     )?;
                     #[cfg(target_os = "linux")]
-                    let fs =
-                        fs.with_peer_timeout(Duration::from_millis(fs_opts.rafs_peer_timeout_ms));
+                    let fs = fs
+                        .with_peer_timeout(Duration::from_millis(fs_opts.rafs_peer_timeout_ms))
+                        .with_origin_verification(fs_opts.verify_rafs_origin);
                     info!("NydusImage::new took {:?}", t.elapsed());
 
                     #[cfg(target_os = "linux")]

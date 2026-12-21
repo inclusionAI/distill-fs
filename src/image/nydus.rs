@@ -185,6 +185,8 @@ pub struct NydusImage {
     #[cfg(target_os = "linux")]
     peer: Option<Arc<LocalChunkClient>>,
     #[cfg(target_os = "linux")]
+    verify_origin: bool,
+    #[cfg(target_os = "linux")]
     store_budget: Option<CacheWriteBudget>,
     #[cfg(target_os = "linux")]
     store_tx: Option<SyncSender<ChunkStoreRequest>>,
@@ -296,6 +298,8 @@ impl NydusImage {
             #[cfg(target_os = "linux")]
             peer: local_chunk_client,
             #[cfg(target_os = "linux")]
+            verify_origin: false,
+            #[cfg(target_os = "linux")]
             store_budget,
             #[cfg(target_os = "linux")]
             store_tx,
@@ -317,6 +321,12 @@ impl NydusImage {
     #[cfg(target_os = "linux")]
     pub(crate) fn for_mount_process(mut self) -> Self {
         self.mount_process = true;
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn with_origin_verification(mut self, enabled: bool) -> Self {
+        self.verify_origin = enabled;
         self
     }
 

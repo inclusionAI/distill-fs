@@ -64,12 +64,16 @@ RAFS images. The current implementation combines:
 - With dedup enabled, v6 shares plaintext across images only for blobs whose
   bootstrap authenticates the inline chunk-digest table through its blob ToC.
   Other v6 blobs use only their blob-specific filecache.
-- RAFS v5 and v6 trust the configured blob backend and local caches. They use
+- By default, RAFS v5 and v6 trust the configured blob backend and local caches. They use
   the metadata digest as a key without rehashing the payload on local hits,
   backend reads or backfill. Corrupt bytes can be returned and shared across
   images. Use a shared ChunkDB only with trusted data sources and writers.
-  Peer prefetch verifies the received bytes against the requested digest
-  before inserting them into the local DB.
+  Remote peer fetches always verify the requested digest.
+- Set `--verify-rafs-origin` to verify decoded backend or filecache bytes
+  once per shared load on a ChunkDB miss, before serving or backfilling.
+  A mismatch fails the read. Existing ChunkDB hits remain trusted. Enable
+  the flag on all writers and start with a clean DB if the old contents
+  are suspect. It has no effect without ChunkDB or a known logical digest.
 - `gc-chunk --dry-run` only skips deletion. It does not print a deletion plan.
 
 ## Build
