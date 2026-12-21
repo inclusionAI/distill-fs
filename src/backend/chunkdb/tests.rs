@@ -114,6 +114,42 @@ fn cache_backfill_expires_while_waiting_for_writer_lock() {
     assert!(budget.try_reserve(bytes).is_some());
 }
 
+#[test]
+fn mount_shutdown_cancels_backfill_after_lock_acquisition() {
+    let dir = TempDir::new().unwrap();
+    let db = ChunkDB::new(dir.path()).unwrap();
+    let data = vec![1; 1024];
+    let cs = CheckSum::from_data(&data, CheckSumMethod::Blake3);
+    let held = db.env.write_txn().unwrap();
+    let (ready, started) = mpsc::channel();
+    *db.writer_channel.before_batch_write_txn.lock().unwrap() = Some(ready);
+    let (reply, result) = mpsc::sync_channel(1);
+    db.writer_channel.submit_high(WriteRequest::AddChunksBatch {
+        batch: ChunkBatch {
+            chunks: vec![(cs, data.clone())],
+            deadline: Some(Instant::now() + Duration::from_secs(60)),
+            _permits: Vec::new(),
+        },
+        reply,
+    });
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    db.begin_mount_shutdown();
+    drop(held);
+    let err = result
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<io::Error>().unwrap().kind(),
+        ErrorKind::Interrupted
+    );
+    assert!(!db.has_chunk(&cs).unwrap());
+
+    // Explicit writes retain their usual completion semantics.
+    db.add_chunks(vec![(cs, data)]).unwrap();
+    assert!(db.has_chunk(&cs).unwrap());
+}
+
 #[derive(Debug, Default)]
 struct RecordingChunkIndex {
     registered: Arc<Mutex<Vec<CheckSum>>>,

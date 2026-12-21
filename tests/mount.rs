@@ -312,6 +312,104 @@ fn nydus_mount_reads_file() {
     mount.wait_for_file(&mountpoint.join("hello.txt"), expected);
 }
 
+#[test]
+#[ignore = "requires Linux FUSE privileges and nydus-image v2.4.0"]
+fn nydus_sigterm_with_blocked_backfill() {
+    nydus_sigterm_with_busy_writer(CacheScenario::Miss);
+}
+
+#[test]
+#[ignore = "requires Linux FUSE privileges and nydus-image v2.4.0"]
+fn nydus_sigterm_with_blocked_access_update() {
+    nydus_sigterm_with_busy_writer(CacheScenario::Hit);
+}
+
+#[test]
+#[ignore = "requires Linux FUSE privileges and nydus-image v2.4.0"]
+fn nydus_sigterm_with_blocked_access_update_without_write_budget() {
+    nydus_sigterm_with_busy_writer(CacheScenario::HitWithoutWriteBudget);
+}
+
+enum CacheScenario {
+    Miss,
+    Hit,
+    HitWithoutWriteBudget,
+}
+
+fn nydus_sigterm_with_busy_writer(scenario: CacheScenario) {
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mnt = tempfile::tempdir_in(&temp).unwrap();
+    let chunks = tempfile::tempdir_in(&temp).unwrap();
+    let index = tempfile::tempdir_in(&temp).unwrap();
+    let expected = b"shared cache contention";
+    let (boot, cfg) = build_nydus_fixture(&tool, &temp, expected, &["--fs-version", "5"]);
+    let checksum = CheckSum::from_data(expected, CheckSumMethod::Blake3);
+    let open =
+        || ChunkDB::new_with_size_and_index_ctl(chunks.path(), Some(64 << 20), None).unwrap();
+    let db = open();
+    let cache_hit = !matches!(scenario, CacheScenario::Miss);
+    if cache_hit {
+        db.add_chunk(&checksum, expected.to_vec()).unwrap();
+    }
+    drop(db);
+    if matches!(scenario, CacheScenario::HitWithoutWriteBudget) {
+        // A directory here prevents the backfill worker from starting.
+        // A cache hit still queues an access update on the ChunkDB writer.
+        fs::create_dir(chunks.path().join(".cache-write-budget")).unwrap();
+    }
+
+    // Keep another process's writer busy from before the read until after
+    // SIGTERM. The mount can open the existing databases with a read txn.
+    let env = unsafe {
+        heed::EnvOpenOptions::new()
+            .read_txn_without_tls()
+            .map_size(64 << 20)
+            .max_dbs(16)
+            .open(chunks.path())
+            .unwrap()
+    };
+    // On failure, release the writer before MountGuard attempts unmount.
+    let mut mount;
+    let held = env.write_txn().unwrap();
+    mount = MountGuard::spawn(
+        &[
+            "mount",
+            "--src",
+            "nydus",
+            "--name",
+            "test",
+            "--bootstrap",
+            boot.to_str().unwrap(),
+            "--cfg",
+            cfg.to_str().unwrap(),
+            "--mountpoint",
+            mnt.path().to_str().unwrap(),
+            "--chunk-db-dir",
+            chunks.path().to_str().unwrap(),
+            "--chunk-db-size",
+            "64MiB",
+            "--image-meta-dir",
+            index.path().to_str().unwrap(),
+        ],
+        mnt.path(),
+    );
+    mount.wait_for_file(&mnt.path().join("hello.txt"), expected);
+    assert!(Command::new("kill")
+        .args(["-TERM", &mount.child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(mount.wait_for_exit().success());
+    assert!(!mnt.path().join("hello.txt").exists());
+    drop(held);
+    drop(env);
+    let db = open();
+    assert_eq!(db.has_chunk(&checksum).unwrap(), cache_hit);
+    db.add_chunk(&checksum, expected.to_vec()).unwrap();
+    assert!(db.has_chunk(&checksum).unwrap());
+}
+
 fn fixture_blobs(temp: &tempfile::TempDir) -> Vec<String> {
     let output: serde_json::Value =
         serde_json::from_slice(&fs::read(temp.path().join("build.json")).unwrap()).unwrap();
