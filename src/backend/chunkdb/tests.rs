@@ -715,7 +715,13 @@ fn batch_map_full_skips_gc_and_preserves_committed_chunks() {
     let pending_cs = CheckSum::from_data(&pending, CheckSumMethod::Blake3);
     let oversized = vec![42; 9 << 20];
     let oversized_cs = CheckSum::from_data(&oversized, CheckSumMethod::Blake3);
-    chunks.extend([(pending_cs, pending), (oversized_cs, oversized)]);
+    let tail = CheckSum::from_data(b"tail", CheckSumMethod::Blake3);
+    chunks.extend([
+        (pending_cs, pending),
+        (oversized_cs, oversized),
+        (tail, b"tail".to_vec()),
+    ]);
+    registered.extend([pending_cs, tail]);
 
     let bytes = chunks.iter().map(|(_, data)| data.capacity()).sum();
     let budget =
@@ -740,7 +746,7 @@ fn batch_map_full_skips_gc_and_preserves_committed_chunks() {
     for cs in registered {
         assert!(db.has_chunk(&cs).unwrap());
     }
-    assert!(!db.has_chunk(&pending_cs).unwrap());
+    assert!(!db.trim_pending().unwrap());
     assert!(!db.has_chunk(&oversized_cs).unwrap());
     assert!(budget.try_reserve(bytes).is_some());
 }
@@ -1110,4 +1116,60 @@ fn orphan_pressure_resumes_repair() -> anyhow::Result<()> {
         assert!(gc.chunk_db.trim_pending()?);
     }
     anyhow::bail!("orphan repair did not finish")
+}
+
+#[test]
+fn full_index_needs_a_commit_before_retry() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let gc = GcWorker::new_with_local_client(dir.path(), Some(8 << 20), None)?;
+    let db = &gc.chunk_db;
+    let mut txn = db.env.write_txn()?;
+    // This layout exhausts the three-tree delete on 4 KiB pages.
+    if db.data_db.stat(&txn)?.page_size != 4096 {
+        return Ok(());
+    }
+    let now = now_epoch_secs();
+    for i in (1..=2000).chain([0]) {
+        let (cs, data) = kib_chunk(i, if i == 0 { 3752 } else { 1 });
+        let (key, time) = (cs.into(), if i == 0 { now - 120 } else { now });
+        db.data_db.put(&mut txn, &key, &data)?;
+        ChunkDB::update_access(&db.access_db, &db.access_index, &mut txn, &key, time)?;
+    }
+    txn.commit()?;
+    assert!(map_full(&db.gc_lru(1).unwrap_err()));
+    gc.run(false)?;
+    assert!(!db.index_incomplete()? && !db.trim_pending()?);
+    let (cs, data) = kib_chunk(2001, 1024);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    db.add_cache_chunks(vec![(cs, Arc::new(data.clone()))], vec![], deadline)?;
+    assert_eq!(db.get_chunk(&cs)?, Some(data));
+    Ok(())
+}
+
+#[test]
+fn leading_orphans_do_not_block_live_eviction() -> anyhow::Result<()> {
+    for explicit in [false, true] {
+        let dir = TempDir::new()?;
+        let gc = GcWorker::new_with_local_client(dir.path(), Some(8 << 20), None)?;
+        let db = &gc.chunk_db;
+        db.add_chunks((0..7).map(|i| kib_chunk(i, 1024)).collect())?;
+        let mut txn = db.env.write_txn()?;
+        db.access_index.clear(&mut txn)?;
+        let now = now_epoch_secs();
+        for i in 0..GC_BATCH as u32 {
+            let key = kib_chunk(i, 1).0.into();
+            ChunkDB::update_access(&db.access_db, &db.access_index, &mut txn, &key, now - 300)?;
+        }
+        let hot = kib_chunk(0, 1024).0;
+        let key = hot.into();
+        ChunkDB::update_access(&db.access_db, &db.access_index, &mut txn, &key, now + 120)?;
+        txn.commit()?;
+        if explicit {
+            db.add_chunks(vec![kib_chunk(7, 1024)])?;
+        } else {
+            gc.run(false)?;
+            assert!(!db.index_incomplete()? && db.has_chunk(&hot)?);
+        }
+    }
+    Ok(())
 }

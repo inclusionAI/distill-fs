@@ -55,6 +55,9 @@ pub const CHUNK_DB_SIZE: usize = 100 * 1024 * 1024 * 1024_usize;
 #[cfg(any(test, not(target_os = "linux")))]
 pub const CHUNK_DB_SIZE: usize = 512 * 1024 * 1024_usize;
 const GC_BATCH: usize = 128;
+// Bound the timestamp fallback while including cold keys outside the
+// first hash-ordered eviction batch.
+const LRU_SAMPLE: usize = GC_BATCH * 16;
 const ACCESS_BATCH_SIZE: usize = 1024;
 const ADD_CHUNKS_BATCH_SIZE: usize = 16;
 const ACCESS_REFRESH_INTERVAL_SECS: u64 = 300;
@@ -674,6 +677,39 @@ impl WriterThread {
         Ok(())
     }
 
+    // Own the transaction here so all error paths release the writer
+    // before retrying a split batch or starting synchronous eviction.
+    fn write_batch(
+        &self,
+        mut wtxn: RwTxn<'_>,
+        batch: &[(CheckSum, Arc<Vec<u8>>)],
+    ) -> heed::Result<bool> {
+        let now = now_epoch_secs();
+        if self.at_capacity(&wtxn)? {
+            return Ok(false);
+        }
+        if self.data_db.is_empty(&wtxn)?
+            && self.access_db.is_empty(&wtxn)?
+            && self.access_index.is_empty(&wtxn)?
+        {
+            maintenance::initialize_empty(&self.env, &mut wtxn)?;
+        }
+        for (cs, data) in batch {
+            let key = CheckSumOnDisk::from(*cs);
+            self.data_db
+                .get_or_put_reserved(&mut wtxn, &key, data.len(), |reserved| {
+                    reserved.write_all(data)
+                })?;
+            // Newly cached bytes must be evictable even after a crash.
+            ChunkDB::update_access(&self.access_db, &self.access_index, &mut wtxn, &key, now)?;
+        }
+        if self.at_capacity(&wtxn)? {
+            return Ok(false);
+        }
+        wtxn.commit()?;
+        Ok(true)
+    }
+
     fn do_add_chunks_sub_batch(
         &self,
         batch: &[(CheckSum, Arc<Vec<u8>>)],
@@ -695,40 +731,9 @@ impl WriterThread {
             if let Some(ready) = self.channel.before_batch_write_txn.lock().unwrap().take() {
                 let _ = ready.send(());
             }
-            let mut wtxn = slow_write_txn(&self.env, "WriterThread::add_chunks")?;
+            let wtxn = slow_write_txn(&self.env, "WriterThread::add_chunks")?;
             check_deadline()?;
-            let now = now_epoch_secs();
-            let result = (|| -> heed::Result<bool> {
-                if self.at_capacity(&wtxn)? {
-                    return Ok(false);
-                }
-                if self.data_db.is_empty(&wtxn)?
-                    && self.access_db.is_empty(&wtxn)?
-                    && self.access_index.is_empty(&wtxn)?
-                {
-                    maintenance::initialize_empty(&self.env, &mut wtxn)?;
-                }
-                for (cs, data) in batch {
-                    let key = CheckSumOnDisk::from(*cs);
-                    self.data_db
-                        .get_or_put_reserved(&mut wtxn, &key, data.len(), |reserved| {
-                            reserved.write_all(data)
-                        })?;
-                    // Newly cached bytes must be evictable even after a crash.
-                    ChunkDB::update_access(
-                        &self.access_db,
-                        &self.access_index,
-                        &mut wtxn,
-                        &key,
-                        now,
-                    )?;
-                }
-                if self.at_capacity(&wtxn)? {
-                    return Ok(false);
-                }
-                wtxn.commit()?;
-                Ok(true)
-            })();
+            let result = self.write_batch(wtxn, batch);
             match result {
                 Ok(true) => break,
                 Ok(false) | Err(heed::Error::Mdb(MdbError::MapFull))
@@ -754,16 +759,22 @@ impl WriterThread {
                     // on the first overflow page of each large value.
                     const OVERFLOW_HEADER: usize = 16;
                     let budget = (size - size / 10).saturating_sub(3 * page);
-                    let mut seen = HashSet::new();
-                    let mut bytes = 0usize;
-                    let cacheable = batch.iter().all(|(cs, data)| {
-                        let len = (data.len() + OVERFLOW_HEADER).next_multiple_of(page);
-                        if seen.insert(CheckSumOnDisk::from(*cs)) {
-                            bytes = bytes.saturating_add(len);
+                    let footprint =
+                        |data: &[u8]| (data.len() + OVERFLOW_HEADER).next_multiple_of(page);
+                    let oversized = |item: &(CheckSum, Arc<Vec<u8>>)| footprint(&item.1) >= budget;
+                    if batch.iter().any(oversized) {
+                        // Cache the runs on both sides of an impossible value.
+                        // Keep the original failure so the worker still backs off.
+                        for part in batch.split(oversized).filter(|part| !part.is_empty()) {
+                            self.do_add_chunks_sub_batch(part, deadline)?;
                         }
-                        len < budget
-                    });
-                    if cacheable {
+                    } else {
+                        let mut seen = HashSet::new();
+                        let bytes = batch
+                            .iter()
+                            .filter(|(cs, _)| seen.insert(CheckSumOnDisk::from(*cs)))
+                            .map(|(_, data)| footprint(data))
+                            .sum::<usize>();
                         if batch.len() > 1 && (bytes >= budget || stat.entries == 0) {
                             let (first, rest) = batch.split_at(batch.len() / 2);
                             self.do_add_chunks_sub_batch(first, deadline)?;
@@ -873,18 +884,31 @@ fn eviction_candidates(
 ) -> heed::Result<Vec<AccessKey>> {
     let txn = env.read_txn()?;
     let mut targets = Vec::new();
+    let (mut incomplete, _) = maintenance::index_status(env, &txn, data, access, index)?;
     for item in index.iter(&txn)?.take(limit) {
-        targets.push(item?.0);
+        let key = item?.0;
+        if data.get(&txn, &key.cs)?.is_none()
+            || access.get(&txn, &key.cs)?.map(|t| t.secs) != Some(key.last_access)
+        {
+            incomplete = true;
+            continue;
+        }
+        targets.push(key);
     }
-    if targets.is_empty() {
-        // Older writers committed data before asynchronously indexing it.
-        // A full legacy cache can have payloads but no remaining LRU entries.
-        for item in data.iter(&txn)?.take(limit) {
+    if incomplete {
+        // A partial index can contain only new writes, or start with
+        // arbitrarily many orphans. Sample live keys and rank by the
+        // preserved timestamps. Leave stale rows to bounded repair.
+        for item in data.iter(&txn)?.take(limit.max(LRU_SAMPLE)) {
             let cs = *item?.0;
             let time = access.get(&txn, &cs)?.map_or(0, |t| t.secs);
             targets.push(AccessKey::new(time, cs));
         }
+        targets.sort_unstable();
+        targets.dedup();
+        targets.truncate(limit);
     }
+    txn.commit()?;
     Ok(targets)
 }
 
@@ -1070,7 +1094,16 @@ impl ChunkDB {
             .recv()
             .map_err(|_| anyhow::anyhow!("Writer thread dropped"))?;
         // Registration is done inside the writer thread per sub-batch after commit.
-        let status = if result.is_ok() { "ok" } else { "error" };
+        let status = match &result {
+            Ok(()) => "ok",
+            Err(e)
+                if e.downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == ErrorKind::WouldBlock) =>
+            {
+                "throttled"
+            }
+            Err(_) => "error",
+        };
         self.metrics.record_add(
             status,
             chunk_count,
@@ -1356,13 +1389,23 @@ impl ChunkDB {
             0.0
         };
 
-        let index_incomplete = self.index_incomplete()?;
-        // Create read transaction for database queries
         let rtxn = self.env.read_txn()?;
+        let (index_incomplete, cursor) = maintenance::index_status(
+            &self.env,
+            &rtxn,
+            self.data_db,
+            self.access_db,
+            self.access_index,
+        )?;
+        // Expose progress without logging the checksum in the cursor.
+        let progress = cursor.map(|key| blake3::hash(&key).to_hex()[..16].to_owned());
 
         // Get chunk count from database statistics (O(1) operation)
         let data_stat = self.data_db.stat(&rtxn)?;
         let total_chunks = data_stat.entries as u64;
+        // High-water allocation includes free pages and pinned snapshots.
+        // It does not measure live usage and must not drive admission.
+        let allocated = (info.last_page_number as u64 + 1) * data_stat.page_size as u64;
 
         // Get access time range from sorted index (O(1) - first and last entry only)
         let mut oldest_access: Option<u64> = None;
@@ -1375,6 +1418,7 @@ impl ChunkDB {
             newest_access = Some(last.0.last_access);
         }
 
+        rtxn.commit()?;
         // Reader statistics
         let num_readers = info.number_of_readers;
         let max_readers = info.maximum_number_of_readers;
@@ -1384,12 +1428,14 @@ impl ChunkDB {
             "storage": {
                 "total_size_bytes": map_size,
                 "used_size_bytes": used_size,
+                "allocated_size_bytes": allocated,
                 "free_size_bytes": free_size,
                 "usage_percent": format!("{:.2}", usage_ratio),
             },
             "chunks": {
                 "total_count": total_chunks,
                 "index_incomplete": index_incomplete,
+                "repair_progress": progress,
                 "trim_pending": self.trim_pending()?,
             },
             "access_time": {
@@ -1432,6 +1478,13 @@ pub struct GcWorker {
     expire_after: Duration,
     high_watermark: f64,
     low_watermark: f64,
+}
+
+fn map_full(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<heed::Error>(),
+        Some(heed::Error::Mdb(MdbError::MapFull))
+    )
 }
 
 impl GcWorker {
@@ -1491,29 +1544,21 @@ impl GcWorker {
         }
         // Under pressure prioritize reclaiming space over scanning expired entries.
         let db = &self.chunk_db;
-        let pressure = db.trim_pending()? || self.usage_ratio()? >= self.high_watermark;
+        let mut pressure = db.trim_pending()? || self.usage_ratio()? >= self.high_watermark;
         if pressure {
-            let requested = db.begin_trim()?;
-            if let Err(err) = self.trim(requested) {
-                if !matches!(
-                    err.downcast_ref::<heed::Error>(),
-                    Some(heed::Error::Mdb(MdbError::MapFull))
-                ) {
-                    return Err(err);
-                }
-                // Legacy maps may lack the pages for even one three-tree delete.
-                // Release ONLY the derived LRU index, preserving data and timestamps.
-                // LMDB aborts atomically if even this transaction cannot commit.
-                let mut txn = slow_write_txn(&db.env, "GcWorker::release_index")?;
-                db.access_index.clear(&mut txn)?;
-                txn.commit()?;
-                warn!("Released ChunkDB eviction index after MapFull, retrying GC.");
-                self.trim(requested)?;
-            }
+            self.trim_with_recovery(db.begin_trim()?)?;
         }
         if db.index_incomplete()? {
-            db.repair_index()
-                .map_err(|err| err.context("rebuild ChunkDB eviction index"))?;
+            if let Err(err) = db.repair_index() {
+                // Index growth can exhaust the map even below the high
+                // watermark. Reclaim once after the smallest batch failed.
+                if !map_full(&err) || self.usage_ratio()? <= self.low_watermark {
+                    return Err(err.context("rebuild ChunkDB eviction index"));
+                }
+                pressure = true;
+                self.trim_with_recovery(db.begin_trim()?)?;
+                db.repair_index()?;
+            }
             if db.only_orphans()? {
                 // Continue from the committed repair cursor on the next pass.
                 return Ok(());
@@ -1530,6 +1575,27 @@ impl GcWorker {
             maintenance::finish_reclaim(&db.env)?;
         }
         Ok(())
+    }
+
+    fn trim_with_recovery(&self, requested: bool) -> anyhow::Result<()> {
+        let db = &self.chunk_db;
+        match self.trim(requested) {
+            Err(err) if map_full(&err) => {}
+            result => return result,
+        }
+        // Preserve payloads and timestamps. Only the derived index
+        // can be released when a three-tree delete does not fit.
+        if db.release_index()? {
+            warn!("Released ChunkDB eviction index after MapFull, retrying GC.");
+            match self.trim(requested && db.forced_pending()?) {
+                Err(err) if map_full(&err) => {}
+                result => return result,
+            }
+        }
+        // The first writer after clear cannot reuse its pages. Only
+        // spend a minimal commit if that writer stalls, even on restart.
+        maintenance::finish_reclaim(&db.env)?;
+        self.trim(requested && db.forced_pending()?)
     }
 
     fn trim(&self, mut requested: bool) -> anyhow::Result<()> {
