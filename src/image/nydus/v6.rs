@@ -15,14 +15,10 @@
 use super::NydusImage;
 use crate::backend::chunkdb::CheckSum;
 use fuse_backend_rs::api::filesystem::ZeroCopyWriter;
-use fuse_backend_rs::file_buf::FileVolatileSlice;
-use fuse_backend_rs::file_traits::FileReadWriteVolatile;
 use nydus_api::{CacheConfigV2, ConfigV2, FileCacheConfig};
 use nydus_rafs::metadata::{RafsInode, RafsSuper, RafsSuperFlags, RAFS_MAX_CHUNK_SIZE};
 use nydus_storage::cache::BlobCache;
-use nydus_storage::device::{
-    BlobChunkInfo, BlobDevice, BlobFeatures, BlobInfo, BlobIoDesc, BlobIoVec,
-};
+use nydus_storage::device::{BlobChunkInfo, BlobDevice, BlobFeatures, BlobInfo, BlobIoDesc};
 use nydus_storage::factory::BLOB_FACTORY;
 use nydus_storage::meta::toc::{TocEntryList, TocLocation, TOC_ENTRY_BLOB_DIGEST};
 use nydus_utils::digest::DigestData;
@@ -37,6 +33,7 @@ use tracing::info;
 
 pub(super) struct V6Reader {
     device: BlobDevice,
+    ranges: super::readahead::ReadAhead<{ 16 << 20 }>,
     shared_blobs: HashMap<u32, SharedBlob>,
     // Fields drop in order. Release the device before collecting its filecache.
     _cache: CacheLifetime,
@@ -210,13 +207,6 @@ impl V6Reader {
             }),
             ..Default::default()
         });
-        // Merge nearby misses without fetching a full MiB for small, sparse reads.
-        if dedup && blobs.iter().any(|blob| trusted_chunk_digests(blob)) {
-            config
-                .rafs
-                .get_or_insert_with(Default::default)
-                .user_io_batch_size = 512 * 1024;
-        }
         let config = Arc::new(config);
         let device = BlobDevice::new(&config, &blobs)?;
         let mut shared_blobs = HashMap::new();
@@ -243,6 +233,7 @@ impl V6Reader {
         );
         Ok(Self {
             device,
+            ranges: Default::default(),
             _cache: lifetime,
             shared_blobs,
         })
@@ -311,65 +302,84 @@ impl V6Reader {
             whole as usize,
             start..end as usize,
             writer,
-            || blob.cache.get_chunk_map().is_ready(&desc.chunkinfo),
-            || self.load_chunk(desc),
+            || {
+                Ok(self.ranges.contains(
+                    desc.blob.blob_index(),
+                    desc.chunkinfo.compressed_offset()..desc.chunkinfo.compressed_end(),
+                ))
+            },
+            || self.load_chunk(blob, desc),
         )
     }
 
-    // Keep Nydus range merging and persistent filecache coverage on a shared miss.
-    fn load_chunk(&self, desc: &BlobIoDesc) -> io::Result<Vec<u8>> {
-        let whole = desc.chunkinfo.uncompressed_size();
-        let mut data = vec![0; whole as usize];
-        let mut full = desc.clone();
-        full.offset = 0;
-        full.size = whole;
-        let mut io = BlobIoVec::new(desc.blob.clone());
-        io.push(full);
-        if self.device.read_to(&mut ChunkBuffer(&mut data), &mut io)? != data.len() {
-            return Err(io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "short RAFS v6 chunk",
-            ));
-        }
-        Ok(data)
-    }
-}
-
-// BlobDevice supplies a FileReadWriteVolatile to the FUSE writer. Capture
-// one logical chunk for backfill when using the filecache path.
-struct ChunkBuffer<'a>(&'a mut [u8]);
-
-impl Write for ChunkBuffer<'_> {
-    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
-        self.0.write(input)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl ZeroCopyWriter for ChunkBuffer<'_> {
-    fn available_bytes(&self) -> usize {
-        self.0.len()
-    }
-
-    fn write_from(
-        &mut self,
-        source: &mut dyn FileReadWriteVolatile,
-        count: usize,
-        offset: u64,
-    ) -> io::Result<usize> {
-        let len = count.min(self.0.len());
-        // SAFETY: this exclusive slice remains live for the synchronous read.
-        let slice = unsafe { FileVolatileSlice::from_raw_ptr(self.0.as_mut_ptr(), len) };
-        let n = source.read_at_volatile(slice, offset)?;
-        if n > len {
+    // Use the Nydus range planner and codec without writing payloads to
+    // BlobDevice's filecache. Batch members share one compressed range.
+    fn load_chunk(&self, blob: &SharedBlob, desc: &BlobIoDesc) -> io::Result<Vec<u8>> {
+        let meta = blob
+            .cache
+            .get_blob_meta_info()?
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "missing RAFS chunk metadata"))?;
+        let chunk = &desc.chunkinfo;
+        let start = chunk.compressed_offset();
+        let id = chunk.id();
+        let (size, decoded, compressed) = if chunk.is_batch() {
+            let batch = meta.get_batch_context(meta.get_batch_index(id)?)?;
+            let size = batch.compressed_size();
+            let decoded = batch.uncompressed_batch_size();
+            (size, decoded, size != decoded)
+        } else {
+            (
+                chunk.compressed_size(),
+                chunk.uncompressed_size(),
+                chunk.is_compressed(),
+            )
+        };
+        if size == 0 || u64::from(decoded) > RAFS_MAX_CHUNK_SIZE || (!compressed && size != decoded)
+        {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
-                "blob read exceeded its buffer",
+                "invalid RAFS chunk size",
             ));
         }
-        self.0 = &mut std::mem::take(&mut self.0)[n..];
-        Ok(n)
+        let end = start + u64::from(size);
+        let raw = self.ranges.read(
+            desc.blob.blob_index(),
+            start..end,
+            || {
+                let chunks =
+                    meta.add_more_chunks(&[meta.get_chunk_info(id as usize)], 512 << 10)?;
+                let last = chunks
+                    .last()
+                    .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "empty RAFS range"))?;
+                let last =
+                    last.compressed_offset() + u64::from(meta.get_compressed_size(last.id())?);
+                Ok(start..end.max(last))
+            },
+            |offset, buf| {
+                let n = blob
+                    .cache
+                    .reader()
+                    .read_all(buf, offset)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                if n != buf.len() {
+                    return Err(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "short RAFS v6 range",
+                    ));
+                }
+                Ok(())
+            },
+        )?;
+        let mut data = vec![0; decoded as usize];
+        blob.cache
+            .decompress_chunk_data(&raw, &mut data, compressed)?;
+        if chunk.is_batch() {
+            let off = meta.get_uncompressed_offset_in_batch_buf(id)? as usize;
+            return data
+                .get(off..off + chunk.uncompressed_size() as usize)
+                .map(|v| v.to_vec())
+                .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid batch range"));
+        }
+        Ok(data)
     }
 }

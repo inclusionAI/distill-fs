@@ -48,8 +48,9 @@ RAFS images. The current implementation combines:
   byte-for-byte.
 - In Nydus mode, `--name` is still required by the CLI parser, but it is not
   used by the mounted filesystem.
-- RAFS v5 can use `--cache-dir` to cache blob ranges on disk or fetch ranges
-  directly from the backend. Its reader supports conventional unencrypted chunks.
+- With dedup enabled, RAFS v5 and eligible RAFS v6 blobs persist payloads
+  only in `ChunkDB`. Without dedup, v5 can use `--cache-dir` for blob ranges
+  or fetch them directly. Its reader supports conventional unencrypted chunks.
 - Native RAFS v6 uses the Nydus blob device and a writable filecache. With
   `--cache-dir`, mounts reuse the `rafs-v6/` subdirectory. With no directory,
   each mount creates a temporary filecache and removes it on graceful shutdown.
@@ -402,29 +403,24 @@ If the database has no access records yet, the access-time fields may be
 
 ### Nydus images
 
-For RAFS v5:
+With dedup enabled, RAFS v5 and eligible RAFS v6 blobs share decoded
+chunks by digest. Reads check recent chunks and ChunkDB, then a verified
+peer when configured and the range is unavailable locally. A miss reads
+from the backend and queues the decoded chunk for ChunkDB. Only the
+requested slice goes to FUSE.
 
-1. Resolve inodes from the RAFS bootstrap.
-2. For each file chunk, compute the expected checksum from RAFS metadata.
-3. Try `ChunkDB` first.
-4. On a miss, fetch the compressed chunk range from the backend or blob cache,
-   then decompress if necessary.
-5. Return the requested slice to FUSE and enqueue the full uncompressed chunk
-   for background storage in `ChunkDB`.
+RAFS v5 uses aligned 4 MiB backend reads when a cache directory is set.
+RAFS v6 uses the Nydus blob device to resolve file offsets, authenticates
+the ToC and digest table on first use, and uses the Nydus range planner
+with a 512 KiB target. The Nydus codec decodes individual chunks or
+batches. Only metadata is reused in `rafs-v6/` for eligible blobs. Nydus
+also creates a sparse data file which this path leaves unpopulated.
+Blobs without authenticated digests use the native filecache alone.
 
-For RAFS v6, the Nydus blob device resolves each requested range across
-logical chunks and data blobs. It handles filecache I/O and decompression.
-With dedup enabled and authenticated digests, concurrent reads can share a
-decoded chunk. Each mount retains up to 16 recent chunks (8 MiB total).
-On first access to an eligible blob, the reader authenticates the ToC and
-digest table and keeps 32 bytes per logical chunk for the mount. It reuses
-both metadata files across mounts with the same cache directory, checking
-them against the bootstrap and fetching missing or damaged data again.
-On a shared miss, the Nydus blob device merges nearby reads with a 512 KiB
-batch target and retains the data in its filecache. A subsequent mount can
-reuse those bytes even if asynchronous ChunkDB backfill did not finish.
-This can store data in both caches.
-A shared hit copies only the requested range from the mapped ChunkDB value.
+Merged reads are shared in memory for the lifetime of the mount. The
+read-ahead window retains up to 48 MiB for v5 (12 aligned blocks) or
+16 MiB for v6 across all blobs. Each mount can also retain 16 recent
+decoded chunks (8 MiB total). In-flight reads can outlive eviction.
 
 Raw-image dedup uses fixed 4 MiB chunks.
 

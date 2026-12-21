@@ -251,10 +251,11 @@ fn nydus_direct_reads_file() {
     let index_dir = tempfile::TempDir::new_in(temp.path()).unwrap();
     let chunk_db = Arc::new(ChunkDB::new(chunk_dir.path()).unwrap());
     let index_db = Arc::new(IndexDB::open(index_dir.path()).unwrap());
+    let cache = tempfile::tempdir_in(&temp).unwrap();
     let image = distill_fs::image::nydus::NydusImage::new(
         &bootstrap,
         &config,
-        "",
+        cache.path().to_str().unwrap(),
         Some((chunk_db.clone(), index_db)),
         None,
     )
@@ -285,6 +286,7 @@ fn nydus_direct_reads_file() {
     assert_eq!(n, expected.len());
     assert_eq!(writer.data, expected);
     drop(image);
+    assert_eq!(fs::read_dir(cache.path()).unwrap().count(), 0);
     let checksum = CheckSum::from_data(expected, CheckSumMethod::Blake3);
     assert!(chunk_db.has_chunk(&checksum).unwrap());
 }
@@ -757,9 +759,8 @@ fn v6_reuses_and_repairs_cached_metadata() {
         &["--fs-version", "6", "--features", "blob-toc"],
     );
     let cache = tempfile::tempdir_in(&root).unwrap();
+    let chunks = tempfile::tempdir_in(&root).unwrap();
     let read = || {
-        // A new ChunkDB on every mount forces reuse of the Nydus filecache.
-        let chunks = tempfile::tempdir_in(&root).unwrap();
         let index = tempfile::tempdir_in(&root).unwrap();
         let db = Arc::new(ChunkDB::new(chunks.path()).unwrap());
         let index = Arc::new(IndexDB::open(index.path()).unwrap());
@@ -776,6 +777,14 @@ fn v6_reuses_and_repairs_cached_metadata() {
     read();
     let id = &fixture_blobs(&root)[0];
     let path = cache.path().join("rafs-v6").join(id);
+    // The Nydus device creates a sparse file even in metadata-only use.
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(
+        fs::metadata(path.with_extension("blob.data"))
+            .unwrap()
+            .blocks(),
+        0
+    );
     let table = path.with_extension("digests");
     let toc = path.with_extension("toc");
     let digest = fs::read(&table).unwrap();

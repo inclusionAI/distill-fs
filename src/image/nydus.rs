@@ -15,6 +15,8 @@
 #[cfg(target_os = "linux")]
 mod chunk;
 #[cfg(target_os = "linux")]
+mod readahead;
+#[cfg(target_os = "linux")]
 mod v6;
 
 use crate::backend::cache::Cache;
@@ -23,8 +25,6 @@ use crate::backend::cache_write_budget::{CacheWriteBudget, CacheWritePermit};
 #[cfg(target_os = "linux")]
 use crate::backend::chunkdb::CheckSumMethod;
 use crate::backend::chunkdb::{CheckSum, ChunkDB};
-#[cfg(target_os = "linux")]
-use crate::backend::dedup::DedupReader;
 use crate::backend::general::GeneralBackend;
 use crate::backend::indexdb::IndexDB;
 use crate::backend::peer::LocalChunkClient;
@@ -162,8 +162,8 @@ struct V5Reader {
     blobs: HashMap<u32, Arc<BlobInfo>>,
     readers: Mutex<HashMap<String, Arc<dyn Backend>>>,
     backend: GeneralBackend,
-    dedup_db: Option<(Arc<ChunkDB>, Arc<IndexDB>)>,
-    local_chunk_client: Option<Arc<LocalChunkClient>>,
+    #[cfg(target_os = "linux")]
+    ranges: Option<readahead::ReadAhead<{ 48 << 20 }>>,
     cache_dir: String,
 }
 
@@ -243,8 +243,9 @@ impl NydusImage {
                 readers: Mutex::new(HashMap::new()),
                 backend: GeneralBackend::from_config(backend)?,
                 cache_dir: cache_dir.to_owned(),
-                dedup_db,
-                local_chunk_client: local_chunk_client.clone(),
+                #[cfg(target_os = "linux")]
+                ranges: (chunk_db.is_some() && !cache_dir.is_empty())
+                    .then(readahead::ReadAhead::default),
             })
         };
         #[cfg(target_os = "linux")]
@@ -381,36 +382,26 @@ impl V5Reader {
                 "Failed to get blob reader."
             );
         })?;
-        if self.cache_dir.is_empty() {
-            let direct_reader = Arc::new(reader);
-            readers.insert(blob_id, direct_reader.clone());
-            Ok(direct_reader)
+        let reader: Arc<dyn Backend> = if self.ranges.is_some() || self.cache_dir.is_empty() {
+            Arc::new(reader)
         } else {
             let cache_file = format!("{}/{}", self.cache_dir, blob_id);
-            let reader_with_cache =
-                Arc::new(Cache::new(reader, &cache_file).map_err(new_std_io_error)?);
-            let final_reader = if let Some((chunk_db, index_db)) = &self.dedup_db {
-                let dedup = DedupReader::new(
-                    reader_with_cache,
-                    chunk_db.clone(),
-                    index_db.clone(),
-                    &blob_id,
-                    self.local_chunk_client.clone(),
-                )
-                .map_err(new_std_io_error)?;
-                Arc::new(dedup) as Arc<dyn Backend>
-            } else {
-                reader_with_cache as Arc<dyn Backend>
-            };
-            readers.insert(blob_id, final_reader.clone());
-            Ok(final_reader)
-        }
+            Arc::new(Cache::new(reader, &cache_file).map_err(new_std_io_error)?)
+        };
+        readers.insert(blob_id, reader.clone());
+        Ok(reader)
     }
 
     #[cfg(target_os = "linux")]
     fn is_cached(&self, chunk: &dyn BlobChunkInfo, blob: &BlobInfo) -> bool {
         if chunk.compressed_size() == 0 {
             return true;
+        }
+        if let Some(ranges) = &self.ranges {
+            return ranges.contains(
+                blob.blob_index(),
+                chunk.compressed_offset()..chunk.compressed_end(),
+            );
         }
         !self.cache_dir.is_empty()
             && self.get_blob_reader(blob).is_ok_and(|reader| {
@@ -422,22 +413,16 @@ impl V5Reader {
     }
 
     #[cfg(target_os = "linux")]
-    fn read_blob_range(
-        &self,
-        reader: &dyn Backend,
-        offset: u64,
-        size: usize,
-    ) -> io::Result<Vec<u8>> {
-        let mut buf = vec![0_u8; size];
+    fn read_blob_range(reader: &dyn Backend, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let mut read = 0;
-        while read < size {
+        while read < buf.len() {
             let n = reader.fetch((offset as usize) + read, &mut buf[read..])?;
             if n == 0 {
                 return Err(io::Error::new(ErrorKind::UnexpectedEof, "short read"));
             }
             read += n;
         }
-        Ok(buf)
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -464,8 +449,29 @@ impl V5Reader {
         }
 
         let reader = self.get_blob_reader(blob)?;
-        let mut compressed =
-            self.read_blob_range(reader.as_ref(), chunk.compressed_offset(), compressed_size)?;
+        let offset = chunk.compressed_offset();
+        let mut compressed = Vec::with_capacity(compressed_size);
+        if let Some(ranges) = &self.ranges {
+            // Keep the existing v5 aligned GETs. A chunk straddling two
+            // blocks must reuse the first block and fetch only the second.
+            let block = crate::backend::CHUNK_SIZE as u64;
+            let mut pos = offset;
+            while pos < chunk.compressed_end() {
+                let start = pos / block * block;
+                let end = (start + block).min(chunk.compressed_end());
+                let part = ranges.read(
+                    blob.blob_index(),
+                    pos..end,
+                    || Ok(start..(start + block).min(reader.size())),
+                    |off, buf| Self::read_blob_range(reader.as_ref(), off, buf),
+                )?;
+                compressed.extend_from_slice(&part);
+                pos = end;
+            }
+        } else {
+            compressed.resize(compressed_size, 0);
+            Self::read_blob_range(reader.as_ref(), offset, &mut compressed)?;
+        }
 
         if !chunk.is_compressed() {
             if compressed.len() < uncompressed_size {
