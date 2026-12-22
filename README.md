@@ -62,8 +62,9 @@ RAFS images. The current implementation combines:
   reap the process asynchronously and enforce their own shutdown timeout.
 - With dedup enabled, v6 shares plaintext across images only for blobs whose
   bootstrap authenticates the inline chunk-digest table through its blob ToC.
-  Other v6 blobs use only their blob-specific filecache.
-- By default, RAFS v5 and v6 trust the configured blob backend and local caches. They use
+  Other v6 blobs use only their blob-specific filecache. Native reads
+  use Nydus digest validation when the blob supplies chunk digests.
+- By default, shared reads trust the blob backend and local caches. They use
   the metadata digest as a key without rehashing the payload on local hits,
   backend reads or backfill. Corrupt bytes can be returned and shared across
   images. Use a shared ChunkDB only with trusted data sources and writers.

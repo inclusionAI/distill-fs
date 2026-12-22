@@ -1124,3 +1124,50 @@ fn v6_rejects_tarfs_at_mount() {
         io::ErrorKind::Unsupported
     );
 }
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
+fn v6_native_reader_recovers_from_damaged_filecache() {
+    use std::os::unix::fs::FileExt;
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let data = b"native v6 filecache data";
+    let (boot, cfg) = build_nydus_fixture(
+        &tool,
+        &root,
+        data,
+        &[
+            "--fs-version",
+            "6",
+            "--features",
+            "blob-toc",
+            "--compressor",
+            "none",
+        ],
+    );
+    let cache = tempfile::tempdir_in(&root).unwrap();
+    let path = cache
+        .path()
+        .join("rafs-v6")
+        .join(&fixture_blobs(&root)[0])
+        .with_extension("blob.data");
+    let read = || {
+        let image =
+            NydusImage::new(&boot, &cfg, cache.path().to_str().unwrap(), None, None).unwrap();
+        assert_eq!(read_range(&image, 0, 100, usize::MAX).unwrap(), data);
+        // Native filecache writes run asynchronously.
+        let start = Instant::now();
+        while !fs::read(&path).unwrap().starts_with(data) {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    read();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all_at(b"X", 0)
+        .unwrap();
+    read();
+}

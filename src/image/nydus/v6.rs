@@ -196,6 +196,9 @@ impl V6Reader {
         };
         config.cache = Some(CacheConfigV2 {
             cache_type: "filecache".to_owned(),
+            // Native reads use Nydus validation. Shared reads authenticate
+            // their own digest table and never write filecache payloads.
+            cache_validate: !dedup || blobs.iter().any(|b| !trusted_chunk_digests(b)),
             file_cache: Some(FileCacheConfig {
                 work_dir: dir
                     .to_str()
