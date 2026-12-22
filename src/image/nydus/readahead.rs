@@ -34,6 +34,14 @@ impl<const LIMIT: u64> ReadAhead<LIMIT> {
             .any(|w| w.covers(blob, &r) && w.data.get().is_some())
     }
 
+    pub fn invalidate(&self, blob: u32, r: Range<u64>) {
+        // A v5 chunk can straddle two windows. A v6 batch can share one.
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|w| w.blob != blob || w.range.end <= r.start || w.range.start >= r.end);
+    }
+
     pub fn read(
         &self,
         blob: u32,
@@ -111,6 +119,26 @@ mod tests {
         assert!(!ranges.contains(0, 0..1));
         assert!(ranges.contains(0, 4..8));
         assert!(ranges.contains(1, 4..8));
+    }
+
+    #[test]
+    fn invalidate_only_overlapping_windows_of_the_same_blob() {
+        let ranges = ReadAhead::<16>::default();
+        for (blob, start) in [(0, 0), (0, 4), (0, 8), (1, 4)] {
+            ranges
+                .read(
+                    blob,
+                    start..start + 1,
+                    || Ok(start..start + 4),
+                    |_, _| Ok(()),
+                )
+                .unwrap();
+        }
+        ranges.invalidate(0, 3..8);
+        assert!(!ranges.contains(0, 0..1));
+        assert!(!ranges.contains(0, 4..5));
+        assert!(ranges.contains(0, 8..9));
+        assert!(ranges.contains(1, 4..5));
     }
 
     #[test]

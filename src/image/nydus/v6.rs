@@ -302,15 +302,10 @@ impl V6Reader {
         let checksum = blob.checksum(desc)?;
         image.read_logical_chunk(
             checksum,
-            whole as usize,
+            &desc.chunkinfo,
             start..end as usize,
             writer,
-            || {
-                Ok(self.ranges.contains(
-                    desc.blob.blob_index(),
-                    desc.chunkinfo.compressed_offset()..desc.chunkinfo.compressed_end(),
-                ))
-            },
+            Some(&self.ranges),
             || self.load_chunk(blob, desc),
         )
     }

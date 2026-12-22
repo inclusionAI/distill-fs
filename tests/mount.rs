@@ -1127,6 +1127,76 @@ fn v6_rejects_tarfs_at_mount() {
 
 #[test]
 #[ignore = "requires nydus-image v2.4.0"]
+fn verified_read_recovers_after_origin_repair() {
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    for (version, offset) in [("5", 0), ("6", 0), ("6", 128 << 10)] {
+        let root = tempfile::tempdir().unwrap();
+        let mut data = vec![42; if offset == 0 { 1 << 20 } else { 2 * offset }];
+        data[..offset].fill(13);
+        let mut options = vec![
+            "--fs-version",
+            version,
+            "--compressor",
+            "none",
+            "--digester",
+            "sha256",
+        ];
+        if version == "6" {
+            options.extend(["--features", "blob-toc"]);
+        }
+        if offset != 0 {
+            options.extend(["--chunk-size", "0x20000"]);
+        }
+        let (boot, cfg) = build_nydus_fixture(&tool, &root, &data, &options);
+        let blob = boot.parent().unwrap().join(&fixture_blobs(&root)[0]);
+        let mut bytes = fs::read(&blob).unwrap();
+        assert!(bytes.starts_with(&data));
+        bytes[offset] ^= 1;
+        fs::write(&blob, &bytes).unwrap();
+
+        let cache = tempfile::tempdir_in(&root).unwrap();
+        let chunks = tempfile::tempdir_in(&root).unwrap();
+        let index = tempfile::tempdir_in(&root).unwrap();
+        let db = Arc::new(ChunkDB::new(chunks.path()).unwrap());
+        let index = Arc::new(IndexDB::open(index.path()).unwrap());
+        let open = |db| {
+            NydusImage::new(
+                &boot,
+                &cfg,
+                cache.path().to_str().unwrap(),
+                Some((db, index.clone())),
+                None,
+            )
+            .unwrap()
+        };
+        let expected = &data[offset..];
+        let key = CheckSum::from_data(expected, CheckSumMethod::Sha256);
+        let image = open(db.clone()).with_origin_verification(true);
+        if offset != 0 {
+            // The first read also fetches its damaged neighbor.
+            assert_eq!(read_range(&image, 0, 1, usize::MAX).unwrap(), [13]);
+        }
+        let read = |image: &NydusImage| read_range(image, offset as u64, 4096, usize::MAX);
+        assert_eq!(read(&image).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(!db.has_chunk(&key).unwrap());
+        bytes[offset] ^= 1;
+        fs::write(&blob, bytes).unwrap();
+        assert_eq!(read(&image).unwrap(), &expected[..4096]);
+        drop(image);
+        assert_eq!(db.get_chunk(&key).unwrap().unwrap(), expected);
+
+        // A default reader with a fresh DB must not inherit rejected bytes.
+        let fresh = tempfile::tempdir_in(&root).unwrap();
+        let fresh = Arc::new(ChunkDB::new(fresh.path()).unwrap());
+        let image = open(fresh.clone());
+        assert_eq!(read(&image).unwrap(), &expected[..4096]);
+        drop(image);
+        assert_eq!(fresh.get_chunk(&key).unwrap().unwrap(), expected);
+    }
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
 fn v6_native_reader_recovers_from_damaged_filecache() {
     use std::os::unix::fs::FileExt;
     let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();

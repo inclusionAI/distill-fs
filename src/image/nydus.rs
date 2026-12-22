@@ -393,26 +393,6 @@ impl V5Reader {
     }
 
     #[cfg(target_os = "linux")]
-    fn is_cached(&self, chunk: &dyn BlobChunkInfo, blob: &BlobInfo) -> bool {
-        if chunk.compressed_size() == 0 {
-            return true;
-        }
-        if let Some(ranges) = &self.ranges {
-            return ranges.contains(
-                blob.blob_index(),
-                chunk.compressed_offset()..chunk.compressed_end(),
-            );
-        }
-        !self.cache_dir.is_empty()
-            && self.get_blob_reader(blob).is_ok_and(|reader| {
-                reader.is_cached(
-                    chunk.compressed_offset() as usize,
-                    chunk.compressed_size() as usize,
-                )
-            })
-    }
-
-    #[cfg(target_os = "linux")]
     fn read_blob_range(reader: &dyn Backend, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let mut read = 0;
         while read < buf.len() {
@@ -676,10 +656,10 @@ impl NydusImage {
 
         let n = self.read_logical_chunk(
             cs,
-            chunk_uncompressed,
+            chunk_info.as_ref(),
             chunk_offset..chunk_offset + wanted,
             w,
-            || Ok(reader.is_cached(chunk_info.as_ref(), &blob)),
+            reader.ranges.as_ref(),
             || {
                 let data = reader.read_chunk_data(chunk_info.as_ref(), &blob)?;
                 if data.len() != chunk_uncompressed {

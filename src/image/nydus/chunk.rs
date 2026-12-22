@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{CheckSum, NydusImage, ZeroCopyWriter};
+use super::{readahead::ReadAhead, BlobChunkInfo, CheckSum, NydusImage, ZeroCopyWriter};
 use once_cell::sync::OnceCell;
 use std::collections::VecDeque;
 use std::io;
@@ -20,19 +20,20 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 impl NydusImage {
-    pub(super) fn read_logical_chunk(
+    pub(super) fn read_logical_chunk<const LIMIT: u64>(
         &self,
         checksum: CheckSum,
-        whole: usize,
+        info: &dyn BlobChunkInfo,
         range: Range<usize>,
         writer: &mut dyn ZeroCopyWriter,
-        cached: impl FnOnce() -> io::Result<bool>,
+        ranges: Option<&ReadAhead<LIMIT>>,
         load: impl FnOnce() -> io::Result<Vec<u8>>,
     ) -> io::Result<usize> {
         if self.chunk_db.is_none() || checksum.raw == [0; 32] {
             let data = load()?;
             return writer.write(&data[range]);
         }
+        let whole = info.uncompressed_size() as usize;
         let chunk = self.recent.entry(checksum, whole);
         if let Some(data) = chunk.data.get() {
             return writer.write(&data[range]);
@@ -42,23 +43,35 @@ impl NydusImage {
         }
         // Coalesce peer and origin reads without holding the cache lock during I/O.
         let data = chunk.data.get_or_try_init(|| -> io::Result<_> {
+            // Batch members may have a zero compressed size but still
+            // depend on the window containing the batch start.
+            let physical = || {
+                let start = info.compressed_offset();
+                start..info.compressed_end().max(start + 1)
+            };
+            let cached = || ranges.is_some_and(|r| r.contains(info.blob_index(), physical()));
             let peer = match &self.peer {
-                Some(client) if !cached()? => client.read_chunk_blocking(&checksum, whole),
+                Some(client) if !cached() => client.read_chunk_blocking(&checksum, whole),
                 _ => None,
+            };
+            let origin = || {
+                let data = load()?;
+                if self.verify_origin && CheckSum::from_data(&data, checksum.method) != checksum {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "RAFS chunk digest mismatch",
+                    ));
+                }
+                Ok(data)
             };
             let data = match peer {
                 Some(data) => data,
-                None => {
-                    let data = load()?;
-                    if self.verify_origin && CheckSum::from_data(&data, checksum.method) != checksum
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "RAFS chunk digest mismatch",
-                        ));
+                None => origin().inspect_err(|_| {
+                    // Let the next read fetch fresh bytes after a decode or digest failure.
+                    if let Some(ranges) = ranges {
+                        ranges.invalidate(info.blob_index(), physical());
                     }
-                    data
-                }
+                })?,
             };
             let data = Arc::new(data);
             self.store_chunk_bg(checksum, data.clone());

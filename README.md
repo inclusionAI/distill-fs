@@ -69,9 +69,11 @@ RAFS images. The current implementation combines:
   backend reads or backfill. Corrupt bytes can be returned and shared across
   images. Use a shared ChunkDB only with trusted data sources and writers.
   Remote peer fetches always verify the requested digest.
-- Set `--verify-rafs-origin` to verify decoded backend or filecache bytes
+- Set `--verify-rafs-origin` to verify decoded backend bytes
   once per shared load on a ChunkDB miss, before serving or backfilling.
-  A mismatch fails the read. Existing ChunkDB hits remain trusted. Enable
+  A mismatch fails the read and evicts overlapping read-ahead windows.
+  Retry after repairing the origin without clearing the cache directory
+  or remounting. Existing ChunkDB hits remain trusted. Enable
   the flag on all writers and start with a clean DB if the old contents
   are suspect. It has no effect without ChunkDB or a known logical digest.
 - `gc-chunk --dry-run` only skips deletion. It does not print a deletion plan.
