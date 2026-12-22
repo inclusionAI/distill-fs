@@ -25,7 +25,10 @@ use std::time::{Duration, Instant};
 use distill_fs::backend::chunkdb::{CheckSum, CheckSumMethod, ChunkDB};
 use distill_fs::backend::indexdb::IndexDB;
 use distill_fs::image::nydus::NydusImage;
-use fuse_backend_rs::api::filesystem::{Context, FileSystem, ZeroCopyWriter};
+use fuse_backend_rs::abi::fuse_abi::FsOptions;
+use fuse_backend_rs::api::filesystem::{
+    Context, DirEntry, Entry, FileSystem, OpenOptions, ZeroCopyWriter,
+};
 
 fn init_tracing() {
     let _ = tracing_subscriber::fmt()
@@ -1033,6 +1036,483 @@ fn v6_reads_across_parent_and_child_blobs() {
         read_range(&image, 65530, 65550, usize::MAX).unwrap(),
         &expected[65530..131080]
     );
+}
+
+fn linux_iftodt(mode: u32) -> u32 {
+    (mode & libc::S_IFMT) >> 12
+}
+
+fn is_overlayfs(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::statfs(cpath.as_ptr(), &mut stat) } == 0;
+    ok && stat.f_type as libc::c_long == libc::OVERLAYFS_SUPER_MAGIC
+}
+
+fn tempdir_for_whiteout_fixture() -> io::Result<tempfile::TempDir> {
+    let default = tempfile::tempdir()?;
+    if !is_overlayfs(default.path()) {
+        return Ok(default);
+    }
+    // Linux ovl_mknod rejects 0/0 character device whiteouts with EPERM even
+    // for root on OverlayFS (for example, Docker container TMPDIR).
+    for candidate in [Path::new("/dev/shm"), Path::new("/tmp"), Path::new("/run")] {
+        if candidate.is_dir() && !is_overlayfs(candidate) {
+            if let Ok(dir) = tempfile::tempdir_in(candidate) {
+                return Ok(dir);
+            }
+        }
+    }
+    Ok(default)
+}
+
+/// Creates an overlayfs-style 0/0 character device whiteout. Returns false when
+/// the environment forbids device nodes (for example rootless containers),
+/// unless `DISTILL_FS_REQUIRE_WHITEOUT` is set.
+fn make_whiteout_fixture(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+    if unsafe { libc::mknod(cpath.as_ptr(), libc::S_IFCHR, libc::makedev(0, 0)) } == 0 {
+        return true;
+    }
+    let err = io::Error::last_os_error();
+    assert!(
+        matches!(
+            err.raw_os_error(),
+            Some(libc::EPERM | libc::EACCES | libc::EROFS)
+        ),
+        "unexpected mknod whiteout failure: {err}"
+    );
+    assert!(
+        std::env::var_os("DISTILL_FS_REQUIRE_WHITEOUT").is_none(),
+        "DISTILL_FS_REQUIRE_WHITEOUT is set but mknod 0/0 failed: {err}"
+    );
+    eprintln!("skipping whiteout DT_CHR assertions, mknod 0/0 failed: {err}");
+    false
+}
+
+fn assert_plus_matches_lookup(
+    image: &NydusImage,
+    ctx: &Context,
+    dir: u64,
+    dirent: &DirEntry,
+    entry: &Entry,
+) -> io::Result<()> {
+    let name = std::ffi::CString::new(dirent.name).unwrap();
+    let lookup = image.lookup(ctx, dir, &name)?;
+    let (plus, attr) = (&entry.attr, &lookup.attr);
+    assert_eq!(dirent.ino, entry.inode, "{name:?}");
+    assert_eq!(entry.inode, lookup.inode, "{name:?}");
+    assert_eq!(dirent.ino, plus.st_ino, "{name:?}");
+    assert_eq!(dirent.type_, linux_iftodt(plus.st_mode), "{name:?}");
+    assert_eq!(
+        (plus.st_mode, plus.st_uid, plus.st_gid),
+        (attr.st_mode, attr.st_uid, attr.st_gid),
+        "{name:?}"
+    );
+    assert_eq!(
+        (plus.st_atime, plus.st_mtime, plus.st_ctime),
+        (attr.st_atime, attr.st_mtime, attr.st_ctime),
+        "{name:?}"
+    );
+    assert_eq!(
+        (entry.attr_timeout, entry.entry_timeout),
+        (lookup.attr_timeout, lookup.entry_timeout),
+        "{name:?}"
+    );
+    Ok(())
+}
+
+type Listing = Vec<(Vec<u8>, u64, u32)>;
+
+/// Lists `dir` from `start` in batches of at most `batch` entries, resuming
+/// from the last returned offset like the kernel. Every entry is checked
+/// against lookup/getattr (readdir) or `assert_plus_matches_lookup` (readdirplus).
+fn paginate(
+    image: &NydusImage,
+    dir: u64,
+    start: u64,
+    batch: usize,
+    plus: bool,
+) -> io::Result<Listing> {
+    let ctx = Context::new();
+    let mut out = Vec::new();
+    let mut offset = start;
+    loop {
+        let before = out.len();
+        let mut next = offset;
+        {
+            let record: &mut dyn FnMut(DirEntry, Option<Entry>) -> io::Result<usize> =
+                &mut |dirent, entry| {
+                    if out.len() - before >= batch {
+                        return Ok(0);
+                    }
+                    assert_ne!(dirent.type_, libc::DT_UNKNOWN as u32);
+                    if let Some(entry) = &entry {
+                        assert_plus_matches_lookup(image, &ctx, dir, &dirent, entry)?;
+                    } else {
+                        let name = std::ffi::CString::new(dirent.name).unwrap();
+                        let lookup = image.lookup(&ctx, dir, &name)?;
+                        let (attr, _) = image.getattr(&ctx, lookup.inode, None)?;
+                        assert_eq!(dirent.ino, lookup.inode, "{name:?}");
+                        assert_eq!(dirent.ino, attr.st_ino, "{name:?}");
+                        assert_eq!(dirent.type_, linux_iftodt(attr.st_mode), "{name:?}");
+                    }
+                    out.push((dirent.name.to_vec(), dirent.ino, dirent.type_));
+                    next = dirent.offset;
+                    Ok(1)
+                };
+            if plus {
+                image.readdirplus(&ctx, dir, 0, 4096, offset, &mut |d, e| record(d, Some(e)))?;
+            } else {
+                image.readdir(&ctx, dir, 0, 4096, offset, &mut |d| record(d, None))?;
+            }
+        }
+        if out.len() == before {
+            return Ok(out);
+        }
+        assert!(next > offset);
+        offset = next;
+    }
+}
+
+fn listing_map(listing: &Listing) -> std::collections::BTreeMap<Vec<u8>, (u64, u32)> {
+    let mut map = std::collections::BTreeMap::new();
+    for (name, ino, d_type) in listing {
+        let prev = map.insert(name.clone(), (*ino, *d_type));
+        assert!(
+            prev.is_none(),
+            "duplicate {:?}",
+            String::from_utf8_lossy(name)
+        );
+    }
+    map
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
+fn nydus_zero_message_open_and_opendir_follow_init_negotiation() -> io::Result<()> {
+    use fuse_backend_rs::abi::fuse_abi::ROOT_ID;
+
+    let (open, opendir) = (
+        FsOptions::ZERO_MESSAGE_OPEN,
+        FsOptions::ZERO_MESSAGE_OPENDIR,
+    );
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let expected = b"zero message open payload";
+    let ctx = Context::new();
+    for version in ["5", "6"] {
+        let temp = tempfile::tempdir()?;
+        let (boot, cfg) = build_nydus_fixture(&tool, &temp, expected, &["--fs-version", version]);
+        let image = NydusImage::new(boot, cfg, "", None, None).unwrap();
+        let file = image.lookup(&ctx, ROOT_ID, c"hello.txt")?.inode;
+
+        // Negotiation does not depend on the RAFS version, so walk the states
+        // once. `None` checks the state before init; the trailing empty set
+        // checks that re-init clears both latches.
+        if version == "5" {
+            let states = [
+                None,
+                Some(FsOptions::empty()),
+                Some(open),
+                Some(opendir),
+                Some(open | opendir),
+                Some(FsOptions::empty()),
+            ];
+            for caps in states {
+                if let Some(caps) = caps {
+                    assert_eq!(image.init(caps)? & (open | opendir), caps);
+                }
+                let latched = caps.unwrap_or_else(FsOptions::empty);
+                let res = image.open(&ctx, file, 0, 0);
+                if latched.contains(open) {
+                    assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::ENOSYS));
+                } else {
+                    assert_eq!(res?, (None, OpenOptions::KEEP_CACHE, None), "{caps:?}");
+                }
+                let res = image.opendir(&ctx, ROOT_ID, 0);
+                if latched.contains(opendir) {
+                    assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::ENOSYS));
+                } else {
+                    assert_eq!(res?, (None, OpenOptions::empty()), "{caps:?}");
+                }
+            }
+        }
+
+        // With both latched the kernel sends fh=0, which reads must ignore.
+        image.init(open | opendir)?;
+        assert_eq!(
+            image.open(&ctx, file, 0, 0).unwrap_err().raw_os_error(),
+            Some(libc::ENOSYS)
+        );
+        assert_eq!(
+            read_range(&image, 0, expected.len() as u32, usize::MAX)?,
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
+fn nydus_readdir_reports_accurate_d_type_and_paginates() -> io::Result<()> {
+    use fuse_backend_rs::abi::fuse_abi::ROOT_ID;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    const DIR: u32 = libc::DT_DIR as u32;
+    const REG: u32 = libc::DT_REG as u32;
+
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    for version in ["5", "6"] {
+        let temp = tempdir_for_whiteout_fixture()?;
+        let source = temp.path().join("source");
+        let subdir = source.join("subdir");
+        fs::create_dir_all(&subdir)?;
+        symlink("hello.txt", source.join("link.txt"))?;
+        let fifo = CString::new(source.join("pipe.fifo").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        let has_whiteout = make_whiteout_fixture(&source.join("whiteout_chr"));
+
+        // A hardlink pair plus enough entries to span multiple 4 KiB RAFS v6
+        // directory blocks in a non-root directory.
+        fs::write(subdir.join("orig.txt"), b"hardlink target")?;
+        fs::hard_link(subdir.join("orig.txt"), subdir.join("hardlink.txt"))?;
+        for i in 0..220 {
+            fs::write(subdir.join(format!("entry_{i:03}.txt")), b"x")?;
+        }
+
+        let (boot, cfg) = build_nydus_fixture(
+            &tool,
+            &temp,
+            b"dtype payload",
+            &["--fs-version", version, "--whiteout-spec", "none"],
+        );
+        let image = NydusImage::new(boot, cfg, "", None, None).unwrap();
+        let ctx = Context::new();
+        let subdir_ino = image.lookup(&ctx, ROOT_ID, c"subdir")?.inode;
+
+        let mut root_types = vec![
+            (".", DIR),
+            ("..", DIR),
+            ("hello.txt", REG),
+            ("link.txt", libc::DT_LNK as u32),
+            ("pipe.fifo", libc::DT_FIFO as u32),
+            ("subdir", DIR),
+        ];
+        if has_whiteout {
+            root_types.push(("whiteout_chr", libc::DT_CHR as u32));
+            let wh = image.lookup(&ctx, ROOT_ID, c"whiteout_chr")?;
+            assert_eq!(wh.attr.st_mode & libc::S_IFMT, libc::S_IFCHR);
+            assert_eq!(wh.attr.st_rdev, 0);
+        }
+
+        for (dir, batch) in [(ROOT_ID, 2), (subdir_ino, 17)] {
+            let seq = paginate(&image, dir, 0, batch, false)?;
+            assert_eq!(
+                paginate(&image, dir, 0, batch, true)?,
+                seq,
+                "v{version} {dir}"
+            );
+            // Resuming from offset 1 skips exactly the first entry.
+            for plus in [false, true] {
+                let resumed = paginate(&image, dir, 1, batch, plus)?;
+                assert_eq!(resumed, seq[1..], "v{version} {dir} plus={plus}");
+            }
+
+            let map = listing_map(&seq);
+            assert_eq!(map[&b"."[..]], (dir, DIR), "v{version} {dir}");
+            assert_eq!(map[&b".."[..]], (ROOT_ID, DIR), "v{version} {dir}");
+            if dir == ROOT_ID {
+                let types: Vec<_> = map
+                    .iter()
+                    .map(|(name, v)| (std::str::from_utf8(name).unwrap(), v.1))
+                    .collect();
+                root_types.sort();
+                assert_eq!(types, root_types, "v{version}");
+            } else {
+                assert_eq!(seq.len(), 224, "v{version} subdir entry count");
+                let orig = map[&b"orig.txt"[..]];
+                assert_eq!(orig.1, REG);
+                assert_eq!(map[&b"hardlink.txt"[..]], orig, "v{version} hardlink");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
+fn v6_corrupted_zero_nid_dirent_returns_eio_without_panicking() -> io::Result<()> {
+    use fuse_backend_rs::abi::fuse_abi::ROOT_ID;
+
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("source");
+    let broken_dir = source.join("broken_dir");
+    fs::create_dir_all(&broken_dir)?;
+    let target_name = "corrupt_target_entry.txt";
+    fs::write(broken_dir.join(target_name), b"corrupt target")?;
+
+    let expected = b"healthy root file";
+    let (boot, cfg) = build_nydus_fixture(&tool, &temp, expected, &["--fs-version", "6"]);
+    let ctx = Context::new();
+
+    // Locate the intact directory and target child's on-disk RAFS v6 NID.
+    let (broken_ino, target_nid) = {
+        let image = NydusImage::new(&boot, &cfg, "", None, None).unwrap();
+        let dir_ino = image.lookup(&ctx, ROOT_ID, c"broken_dir")?.inode;
+        let child_ino = image
+            .lookup(&ctx, dir_ino, c"corrupt_target_entry.txt")?
+            .inode;
+        assert_ne!(child_ino, 0);
+        (dir_ino, child_ino)
+    };
+
+    // Corrupt only target_name's 12-byte RafsV6Dirent { e_nid: u64, e_nameoff: u16,
+    // e_file_type: u8 (EROFS_FT_REG_FILE = 1), e_reserved: u8 (0) } by zeroing e_nid.
+    // Small RAFS v6 directories can be inlined after their inode rather than 4 KiB
+    // block-aligned, so locate the dirent relative to the directory data start.
+    let mut bytes = fs::read(&boot)?;
+    let name_bytes = target_name.as_bytes();
+    let mut patched = 0usize;
+    let mut search_from = 0usize;
+    while let Some(rel) = bytes[search_from..]
+        .windows(name_bytes.len())
+        .position(|w| w == name_bytes)
+    {
+        let name_pos = search_from + rel;
+        search_from = name_pos + 1;
+        let scan_start = name_pos.saturating_sub(4096);
+        for pos in scan_start..name_pos.saturating_sub(11) {
+            if bytes[pos..pos + 8] != target_nid.to_le_bytes()
+                || bytes[pos + 10] != 1
+                || bytes[pos + 11] != 0
+            {
+                continue;
+            }
+            let name_off = u16::from_le_bytes([bytes[pos + 8], bytes[pos + 9]]) as usize;
+            let Some(dir_start) = name_pos.checked_sub(name_off) else {
+                continue;
+            };
+            if pos < dir_start || (pos - dir_start) % 12 != 0 || dir_start + 12 > name_pos {
+                continue;
+            }
+            let first_name_off =
+                u16::from_le_bytes([bytes[dir_start + 8], bytes[dir_start + 9]]) as usize;
+            if first_name_off >= 12 && first_name_off % 12 == 0 && pos < dir_start + first_name_off
+            {
+                bytes[pos..pos + 8].fill(0);
+                patched += 1;
+            }
+        }
+    }
+    assert_eq!(
+        patched, 1,
+        "expected exactly one v6 dirent match to corrupt"
+    );
+    fs::write(&boot, bytes)?;
+
+    let image = NydusImage::new(&boot, &cfg, "", None, None).unwrap();
+    let err = image
+        .readdir(&ctx, broken_ino, 0, 4096, 0, &mut |_| Ok(1))
+        .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EIO));
+
+    let err = image
+        .readdirplus(&ctx, broken_ino, 0, 4096, 0, &mut |_, _| Ok(1))
+        .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EIO));
+
+    // Subsequent healthy requests on the same mounted image must still succeed.
+    let mut root_names = Vec::new();
+    image.readdir(&ctx, ROOT_ID, 0, 4096, 0, &mut |entry| {
+        root_names.push(entry.name.to_vec());
+        Ok(1)
+    })?;
+    assert!(root_names.contains(&b"hello.txt".to_vec()));
+    assert!(root_names.contains(&b"broken_dir".to_vec()));
+    assert_eq!(
+        read_range(&image, 0, expected.len() as u32, usize::MAX)?,
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
+fn v5_unreadable_dirent_inode_degrades_readdir_to_dt_unknown() -> io::Result<()> {
+    use fuse_backend_rs::abi::fuse_abi::ROOT_ID;
+    use std::collections::BTreeMap;
+
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("source");
+    for dir in ["a", "b"] {
+        fs::create_dir_all(source.join(dir))?;
+        fs::write(source.join(dir).join("peer.txt"), b"peer")?;
+    }
+    fs::write(source.join("a/shared.txt"), b"shared")?;
+    fs::hard_link(source.join("a/shared.txt"), source.join("b/shared.txt"))?;
+    let (boot, cfg) = build_nydus_fixture(&tool, &temp, b"hello", &["--fs-version", "5"]);
+    let ctx = Context::new();
+    let shared_ino = {
+        let image = NydusImage::new(&boot, &cfg, "", None, None).unwrap();
+        let a = image.lookup(&ctx, ROOT_ID, c"a")?.inode;
+        image.lookup(&ctx, a, c"shared.txt")?.inode
+    };
+
+    // Clear the inode table slot of the shared inode number. Directory walks
+    // reach children through their own slots, so the hardlink whose slot is not
+    // `shared_ino` stays listable while its inode number no longer resolves.
+    // RafsV5SuperBlock::s_inode_table_offset is at byte 32; slot i is at (i - 1) * 4.
+    let mut bytes = fs::read(&boot)?;
+    let table = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+    let slot = table + (shared_ino as usize - 1) * 4;
+    assert_ne!(bytes[slot..slot + 4], [0u8; 4]);
+    bytes[slot..slot + 4].fill(0);
+    fs::write(&boot, bytes)?;
+
+    let image = NydusImage::new(&boot, &cfg, "", None, None).unwrap();
+    let mut listable = 0;
+    for name in [c"a", c"b"] {
+        let dir = image.lookup(&ctx, ROOT_ID, name)?.inode;
+        let mut types = BTreeMap::new();
+        let res = image.readdir(&ctx, dir, 0, 4096, 0, &mut |entry| {
+            types.insert(entry.name.to_vec(), entry.type_);
+            Ok(1)
+        });
+        if res.is_err() {
+            // This directory holds the hardlink whose own slot was cleared.
+            continue;
+        }
+        listable += 1;
+        let types: Vec<_> = types.into_iter().collect();
+        assert_eq!(
+            types,
+            [
+                (b".".to_vec(), libc::DT_DIR as u32),
+                (b"..".to_vec(), libc::DT_DIR as u32),
+                (b"peer.txt".to_vec(), libc::DT_REG as u32),
+                (b"shared.txt".to_vec(), libc::DT_UNKNOWN as u32),
+            ],
+            "{name:?}"
+        );
+        // readdirplus must return an Entry for every name, so it still fails.
+        assert!(image
+            .readdirplus(&ctx, dir, 0, 4096, 0, &mut |_, _| Ok(1))
+            .is_err());
+    }
+    assert_eq!(listable, 1);
+    Ok(())
 }
 
 #[test]
