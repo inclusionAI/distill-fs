@@ -944,3 +944,25 @@ fn small_capacity_gc_and_map_full_preserve_data_and_capacity() {
     assert_eq!(db.get_chunk(&cs).unwrap(), Some(data));
     assert_eq!(db.env.info().map_size, 8 << 20);
 }
+
+#[test]
+fn recently_indexed_hit_does_not_wait_for_the_writer_on_shutdown() {
+    let dir = TempDir::new().unwrap();
+    let db = ChunkDB::new(dir.path()).unwrap();
+    let cs = CheckSum::from_data(b"hot", CheckSumMethod::Blake3);
+    db.add_chunk(&cs, b"hot".to_vec()).unwrap();
+    wait_for_access_time(&db, &cs.into()).unwrap();
+
+    let env = db.env.clone();
+    let lock = env.write_txn().unwrap();
+    assert!(db.with_chunk(&cs, |_| Ok(())).unwrap().is_some());
+    let (tx, rx) = mpsc::channel();
+    let shutdown = thread::spawn(move || {
+        drop(db);
+        tx.send(()).unwrap();
+    });
+    let result = rx.recv_timeout(Duration::from_secs(2));
+    drop(lock);
+    shutdown.join().unwrap();
+    result.expect("a recent hit should not need a write transaction");
+}

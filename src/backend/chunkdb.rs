@@ -327,6 +327,12 @@ pub struct GcDeleteResult {
     pub checksums: Vec<CheckSum>,
 }
 
+impl AccessTime {
+    fn is_recent(self, now: u64) -> bool {
+        now.saturating_sub(self.secs) < ACCESS_UPDATE_MIN_INTERVAL_SECS
+    }
+}
+
 impl<'a> BytesEncode<'a> for AccessTime {
     type EItem = AccessTime;
 
@@ -625,6 +631,15 @@ impl WriterThread {
     }
 
     fn commit_access_batch(&self, batch: &[CheckSumOnDisk], now: u64) {
+        // A warm batch can drain without competing for LMDB's single writer.
+        // Mixed batches still recheck timestamps under the write transaction.
+        if let Ok(txn) = self.env.read_txn() {
+            if batch.iter().all(
+                |cs| matches!(self.access_db.get(&txn, cs), Ok(Some(old)) if old.is_recent(now)),
+            ) {
+                return;
+            }
+        }
         match slow_write_txn(&self.env, "WriterThread::access_update") {
             Ok(mut wtxn) => {
                 for cs in batch {
@@ -1243,7 +1258,7 @@ impl ChunkDB {
         now: u64,
     ) -> anyhow::Result<()> {
         if let Some(old) = access_db.get(wtxn, cs)? {
-            if now <= old.secs || now.saturating_sub(old.secs) < ACCESS_UPDATE_MIN_INTERVAL_SECS {
+            if old.is_recent(now) {
                 return Ok(());
             }
             let old_key = AccessKey::new(old.secs, *cs);
