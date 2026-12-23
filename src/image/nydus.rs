@@ -22,9 +22,9 @@ mod v6;
 use crate::backend::cache::Cache;
 #[cfg(target_os = "linux")]
 use crate::backend::cache_write_budget::{CacheWriteBudget, CacheWritePermit};
-#[cfg(target_os = "linux")]
-use crate::backend::chunkdb::CheckSumMethod;
 use crate::backend::chunkdb::{CheckSum, ChunkDB};
+#[cfg(target_os = "linux")]
+use crate::backend::chunkdb::{CheckSumMethod, CHUNK_STORE_BATCH_SIZE};
 use crate::backend::general::GeneralBackend;
 use crate::backend::indexdb::IndexDB;
 use crate::backend::peer::LocalChunkClient;
@@ -85,8 +85,6 @@ use tracing::warn;
 
 #[cfg(target_os = "linux")]
 const CHUNK_STORE_REQ_BUF_SIZE: usize = 4096;
-#[cfg(target_os = "linux")]
-const CHUNK_STORE_BATCH_SIZE: usize = 64;
 #[cfg(target_os = "linux")]
 const CACHE_WRITE_SLOTS: usize = 64;
 #[cfg(target_os = "linux")]

@@ -436,6 +436,11 @@ Concurrent readers on one mount share each in-flight block download.
 The mount retains up to 12 completed blocks (48 MiB) across all blobs
 and up to 16 recent decoded chunks (8 MiB total).
 
+Asynchronous backfill commits chunk data, access times and the LRU index
+in one LMDB transaction per batch. A batch holds up to 64 chunks and
+4 MiB of decoded data. A larger individual chunk is committed on its own.
+The pending backfill budget remains 16 MiB per active writer slot.
+
 RAFS v6 uses the Nydus blob device to resolve file offsets and authenticates
 the ToC and digest table on first use. The Nydus codec decodes individual
 chunks or batches on demand. Only the requested logical chunks enter

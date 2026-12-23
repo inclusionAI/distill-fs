@@ -691,6 +691,121 @@ fn test_add_chunks_registers_per_sub_batch() {
     assert_eq!(registered, expected_sorted);
 }
 
+fn backfill_chunk(data: Vec<u8>) -> (CheckSum, Arc<Vec<u8>>) {
+    let cs = CheckSum::from_data(&data, CheckSumMethod::Blake3);
+    (cs, Arc::new(data))
+}
+
+#[test]
+fn backfill_commits_data_and_lru_once_per_64_chunks() {
+    let dir = TempDir::new().unwrap();
+    let db = ChunkDB::new(dir.path()).unwrap();
+    let chunks: Vec<_> = (0..65u8).map(|i| backfill_chunk(vec![i])).collect();
+    assert_eq!(WriterThread::backfill_batch_len(&chunks), 64);
+    let before = db.env.info().last_txn_id;
+    db.add_cache_chunks(
+        chunks.clone(),
+        vec![],
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap();
+
+    // Both indexes must already be visible, without an asynchronous touch.
+    let txn = db.env.read_txn().unwrap();
+    assert_eq!(db.env.info().last_txn_id - before, 2);
+    assert_eq!(db.access_index.len(&txn).unwrap(), 65);
+    for (cs, data) in chunks {
+        let key = CheckSumOnDisk::from(cs);
+        assert_eq!(db.data_db.get(&txn, &key).unwrap(), Some(data.as_slice()));
+        let time = db.access_db.get(&txn, &key).unwrap().unwrap();
+        assert!(db
+            .access_index
+            .get(&txn, &AccessKey::new(time.secs, key))
+            .unwrap()
+            .is_some());
+    }
+}
+
+#[test]
+fn backfill_splits_on_decoded_bytes_and_isolates_oversized_chunks() {
+    let dir = TempDir::new().unwrap();
+    let db = ChunkDB::new(dir.path()).unwrap();
+    let chunks = [3 << 20, 1 << 20, 1, (4 << 20) + 1, 1]
+        .into_iter()
+        .enumerate()
+        .map(|(i, size)| backfill_chunk(vec![i as u8; size]))
+        .collect();
+    let before = db.env.info().last_txn_id;
+    db.add_cache_chunks(chunks, vec![], Instant::now() + Duration::from_secs(10))
+        .unwrap();
+    // Exactly 4 MiB, one byte, one oversized chunk, then one byte.
+    assert_eq!(db.env.info().last_txn_id - before, 4);
+    let txn = db.env.read_txn().unwrap();
+    assert_eq!(db.data_db.len(&txn).unwrap(), 5);
+    assert_eq!(db.access_index.len(&txn).unwrap(), 5);
+}
+
+#[test]
+fn backfill_rolls_back_data_and_lru_together_on_map_full() {
+    let temp = TempDir::new().unwrap();
+    let control = Arc::new(RecordingChunkIndex::default());
+    let db =
+        ChunkDB::new_with_size_and_index_ctl(temp.path(), Some(8 << 20), Some(control.clone()))
+            .unwrap();
+    let cached = CheckSum::from_data(b"cached", CheckSumMethod::Blake3);
+    db.add_chunk(&cached, b"cached".to_vec()).unwrap();
+    assert!(wait_for_access_time(&db, &CheckSumOnDisk::from(cached)).is_some());
+
+    // Two 4 MiB batches cannot both fit with LMDB overhead. The second
+    // transaction must roll back the small chunk and its LRU entries too.
+    let committed = vec![1; CHUNK_STORE_BATCH_BYTES];
+    let committed_cs = CheckSum::from_data(&committed, CheckSumMethod::Blake3);
+    let pending = b"uncommitted".to_vec();
+    let pending_cs = CheckSum::from_data(&pending, CheckSumMethod::Blake3);
+    let large = vec![42; CHUNK_STORE_BATCH_BYTES - pending.len()];
+    let large_cs = CheckSum::from_data(&large, CheckSumMethod::Blake3);
+    let chunks = vec![
+        (committed_cs, committed),
+        (pending_cs, pending),
+        (large_cs, large),
+    ];
+
+    let bytes = chunks.iter().map(|(_, data)| data.capacity()).sum();
+    let budget =
+        crate::backend::cache_write_budget::CacheWriteBudget::new(temp.path(), 1, bytes).unwrap();
+    let permit = budget.try_reserve(bytes).unwrap();
+    let err = db
+        .add_cache_chunks(
+            chunks
+                .into_iter()
+                .map(|(cs, data)| (cs, Arc::new(data)))
+                .collect(),
+            vec![permit],
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<heed::Error>(),
+        Some(heed::Error::Mdb(MdbError::MapFull))
+    ));
+    assert_eq!(control.registered(), vec![cached, committed_cs]);
+    assert!(control.unregistered().is_empty());
+    assert!(db.trim_pending().unwrap());
+    assert!(db.has_chunk(&cached).unwrap());
+    assert!(db.has_chunk(&committed_cs).unwrap());
+    assert!(!db.has_chunk(&pending_cs).unwrap());
+    assert!(!db.has_chunk(&large_cs).unwrap());
+    let txn = db.env.read_txn().unwrap();
+    assert_eq!(db.access_db.len(&txn).unwrap(), 2);
+    assert_eq!(db.access_index.len(&txn).unwrap(), 2);
+    assert!(db
+        .access_db
+        .get(&txn, &pending_cs.into())
+        .unwrap()
+        .is_none());
+    assert!(budget.try_reserve(bytes).is_some());
+}
+
 #[test]
 fn batch_map_full_skips_gc_and_preserves_committed_chunks() {
     let temp = TempDir::new().unwrap();
@@ -1051,7 +1166,7 @@ fn gc_resumes_and_accepts_the_same_size_without_a_small_write() -> anyhow::Resul
         (8192, 7, false, 1),
         (8192, 7, true, 1),
         (6656, 5, false, 1),
-        (16384, 10, true, 5),
+        (12288, 8, true, 3),
     ] {
         let dir = TempDir::new()?;
         let open = || GcWorker::new_with_local_client(dir.path(), Some(kib << 10), None);
