@@ -77,13 +77,13 @@ fn test_health_checker_opens_breaker_when_server_unavailable() {
     let client = LocalChunkClient::new(runtime, &sock, Duration::from_millis(100));
 
     // Manually close the breaker to simulate a previously-healthy state.
-    client.breaker.record_success();
-    assert!(!client.breaker.should_reject());
+    client.rpc.breaker.record_success();
+    assert!(!client.rpc.breaker.should_reject());
 
     client.start_health_checker();
 
     // Wait for the first health check tick to fire and detect the unavailable socket.
-    wait_until(|| client.breaker.should_reject());
+    wait_until(|| client.rpc.breaker.should_reject());
 }
 
 #[test]
@@ -107,13 +107,13 @@ fn test_health_checker_closes_breaker_when_server_available() {
     let client = LocalChunkClient::new(runtime, &sock, Duration::from_millis(300));
 
     // Breaker starts closed (default), manually open it to simulate prior failure.
-    client.breaker.record_failure();
-    assert!(client.breaker.should_reject());
+    client.rpc.breaker.record_failure();
+    assert!(client.rpc.breaker.should_reject());
 
     client.start_health_checker();
 
     // Wait for the health check to detect the running server and close the breaker.
-    wait_until(|| !client.breaker.should_reject());
+    wait_until(|| !client.rpc.breaker.should_reject());
 
     shutdown.shutdown();
     handle.join().unwrap();

@@ -153,6 +153,10 @@ pub trait ChunkIndexControl: Send + Sync {
             .iter()
             .all(|checksum| self.register_chunk(checksum))
     }
+    // Optional cache admissions may publish ownership asynchronously.
+    fn register_cached_chunks(&self, checksums: Vec<CheckSum>) {
+        let _ = self.register_chunks(&checksums);
+    }
     fn unregister_chunk(&self, checksum: &CheckSum) -> bool;
     fn unregister_chunks(&self, checksums: &[CheckSum]) -> bool {
         checksums
@@ -730,7 +734,11 @@ impl WriterThread {
         // A later sub-batch may fail. Publish each committed sub-batch immediately.
         if let Some(ctl) = &self.index_ctl {
             let checksums: Vec<CheckSum> = batch.iter().map(|(cs, _)| *cs).collect();
-            let _ = ctl.register_chunks(&checksums);
+            if deadline.is_some() {
+                ctl.register_cached_chunks(checksums);
+            } else {
+                let _ = ctl.register_chunks(&checksums);
+            }
         }
         self.channel
             .enqueue_access_many(batch.iter().map(|(cs, _)| CheckSumOnDisk::from(*cs)));

@@ -73,6 +73,7 @@ const CONNECTION_POOL_MAX_SIZE: usize = 8;
 const CONNECTION_POOL_IDLE_TTL_SECS: u64 = 30;
 const SERVER_KEEPALIVE_IDLE_TIMEOUT_SECS: u64 = 30;
 const SESSION_MAX_INFLIGHT: usize = 32;
+const REGISTRATION_QUEUE_BATCHES: usize = 64;
 
 fn session_clock_base() -> Instant {
     static BASE: OnceLock<Instant> = OnceLock::new();
@@ -2256,6 +2257,14 @@ impl Clone for CircuitBreaker {
 #[derive(Debug, Clone)]
 pub struct LocalChunkClient {
     runtime: PeerRuntime,
+    rpc: LocalRpc,
+    registrations: OnceLock<mpsc::Sender<Vec<CheckSum>>>,
+}
+
+// Async tasks own the transport only. Holding the runtime here would
+// keep it alive through a pending RPC when the last mount exits.
+#[derive(Debug, Clone)]
+struct LocalRpc {
     socket_path: PathBuf,
     timeout: Duration,
     pool: Arc<UnixConnPool>,
@@ -2268,11 +2277,14 @@ impl LocalChunkClient {
         let meter = global::meter("distill_fs.local");
         Self {
             runtime,
-            socket_path: socket_path.as_ref().to_path_buf(),
-            timeout,
-            pool: Arc::new(UnixConnPool::default()),
-            metrics: LocalClientMetrics::new(&meter),
-            breaker: Arc::new(CircuitBreaker::new(CIRCUIT_BREAKER_COOLDOWN)),
+            registrations: OnceLock::new(),
+            rpc: LocalRpc {
+                socket_path: socket_path.as_ref().to_path_buf(),
+                timeout,
+                pool: Arc::new(UnixConnPool::default()),
+                metrics: LocalClientMetrics::new(&meter),
+                breaker: Arc::new(CircuitBreaker::new(CIRCUIT_BREAKER_COOLDOWN)),
+            },
         }
     }
 
@@ -2280,10 +2292,10 @@ impl LocalChunkClient {
     /// socket and updates the circuit breaker.  This keeps the FUSE I/O
     /// path from having to discover unavailability itself in most cases.
     pub fn start_health_checker(&self) {
-        let socket_path = self.socket_path.clone();
-        let timeout_dur = self.timeout;
-        let breaker = Arc::clone(&self.breaker);
-        let metrics = self.metrics.clone();
+        let socket_path = self.rpc.socket_path.clone();
+        let timeout_dur = self.rpc.timeout;
+        let breaker = Arc::clone(&self.rpc.breaker);
+        let metrics = self.rpc.metrics.clone();
         self.runtime.spawn(async move {
             let mut tick = interval(HEALTH_CHECK_INTERVAL);
             loop {
@@ -2313,7 +2325,7 @@ impl LocalChunkClient {
     }
 
     pub fn register_local_chunk(&self, checksum: &CheckSum) -> bool {
-        self.runtime.block_on(self.control_request(
+        self.runtime.block_on(self.rpc.control_request(
             "register",
             MessageType::RegisterChunk,
             checksum,
@@ -2321,7 +2333,7 @@ impl LocalChunkClient {
     }
 
     pub fn register_local_chunks(&self, checksums: &[CheckSum]) -> bool {
-        self.runtime.block_on(self.control_batch_request(
+        self.runtime.block_on(self.rpc.control_batch_request(
             "register_batch",
             MessageType::RegisterChunks,
             checksums,
@@ -2329,7 +2341,7 @@ impl LocalChunkClient {
     }
 
     pub fn unregister_local_chunk(&self, checksum: &CheckSum) -> bool {
-        self.runtime.block_on(self.control_request(
+        self.runtime.block_on(self.rpc.control_request(
             "unregister",
             MessageType::UnregisterChunk,
             checksum,
@@ -2337,7 +2349,7 @@ impl LocalChunkClient {
     }
 
     pub fn unregister_local_chunks(&self, checksums: &[CheckSum]) -> bool {
-        self.runtime.block_on(self.control_batch_request(
+        self.runtime.block_on(self.rpc.control_batch_request(
             "unregister_batch",
             MessageType::UnregisterChunks,
             checksums,
@@ -2345,13 +2357,15 @@ impl LocalChunkClient {
     }
 
     pub async fn prefetch_chunk(&self, checksum: &CheckSum) -> bool {
-        self.control_request("prefetch", MessageType::PrefetchChunk, checksum)
+        self.rpc
+            .control_request("prefetch", MessageType::PrefetchChunk, checksum)
             .await
     }
 
     #[allow(dead_code)]
     pub async fn health_check(&self) -> bool {
-        self.control_request("health_check", MessageType::HealthCheck, &CheckSum::empty())
+        self.rpc
+            .control_request("health_check", MessageType::HealthCheck, &CheckSum::empty())
             .await
     }
 
@@ -2360,20 +2374,66 @@ impl LocalChunkClient {
     pub(crate) fn read_client(&self, timeout: Duration) -> Self {
         Self::new(
             self.runtime.clone(),
-            &self.socket_path,
-            timeout.min(self.timeout),
+            &self.rpc.socket_path,
+            timeout.min(self.rpc.timeout),
         )
     }
 
     /// Only the Unix server may consult peers on GetChunk. Older servers
     /// simply return a local miss, in which case RAFS reads the origin.
     pub(crate) fn read_chunk_blocking(&self, checksum: &CheckSum, len: usize) -> Option<Vec<u8>> {
-        if len > MAX_CHUNK_PAYLOAD_SIZE || self.breaker.should_reject() {
+        if len > MAX_CHUNK_PAYLOAD_SIZE || self.rpc.breaker.should_reject() {
             return None;
         }
         self.runtime
-            .block_on(self.request("get_chunk", MessageType::GetChunk, checksum))
+            .block_on(
+                self.rpc
+                    .request("get_chunk", MessageType::GetChunk, checksum),
+            )
             .filter(|data| data.len() == len)
+    }
+
+    fn start_registrations(&self) -> mpsc::Sender<Vec<CheckSum>> {
+        // Each cache transaction submits at most 16 digests. A full queue
+        // drops hints, never data. The server reconciles missing owners.
+        let (tx, mut rx) = mpsc::channel::<Vec<CheckSum>>(REGISTRATION_QUEUE_BATCHES);
+        let rpc = self.rpc.clone();
+        self.runtime.spawn(async move {
+            while let Some(mut batch) = rx.recv().await {
+                for _ in 1..REGISTRATION_QUEUE_BATCHES {
+                    let Ok(more) = rx.try_recv() else { break };
+                    batch.extend(more);
+                }
+                rpc.control_batch_request("register_batch", MessageType::RegisterChunks, &batch)
+                    .await;
+            }
+        });
+        tx
+    }
+}
+
+impl LocalRpc {
+    async fn session(&self) -> io::Result<Arc<MultiplexedSession>> {
+        match timeout(
+            self.timeout,
+            self.pool.acquire(|| async {
+                let stream = UnixStream::connect(&self.socket_path).await?;
+                Ok(MultiplexedSession::from_unix(stream))
+            }),
+        )
+        .await
+        {
+            Ok(Ok(session)) => Ok(session),
+            Ok(Err(err)) => {
+                debug!(
+                    sock = display(self.socket_path.display()),
+                    err = debug(&err),
+                    "local chunk socket unavailable"
+                );
+                Err(err)
+            }
+            Err(_) => Err(timeout_error("local connect")),
+        }
     }
 
     async fn control_request(
@@ -2446,26 +2506,7 @@ impl LocalChunkClient {
         message_type: MessageType,
         checksum: &CheckSum,
     ) -> io::Result<Option<Vec<u8>>> {
-        let session = match timeout(
-            self.timeout,
-            self.pool.acquire(|| async {
-                let stream = UnixStream::connect(&self.socket_path).await?;
-                Ok(MultiplexedSession::from_unix(stream))
-            }),
-        )
-        .await
-        {
-            Ok(Ok(session)) => session,
-            Ok(Err(err)) => {
-                debug!(
-                    sock = display(self.socket_path.display()),
-                    err = debug(&err),
-                    "local chunk socket unavailable"
-                );
-                return Err(err);
-            }
-            Err(_) => return Err(timeout_error("local connect")),
-        };
+        let session = self.session().await?;
         let response = session
             .send_request(Request::whole_chunk(message_type, *checksum), self.timeout)
             .await;
@@ -2486,26 +2527,7 @@ impl LocalChunkClient {
         if checksums.is_empty() {
             return Ok(true);
         }
-        let session = match timeout(
-            self.timeout,
-            self.pool.acquire(|| async {
-                let stream = UnixStream::connect(&self.socket_path).await?;
-                Ok(MultiplexedSession::from_unix(stream))
-            }),
-        )
-        .await
-        {
-            Ok(Ok(session)) => session,
-            Ok(Err(err)) => {
-                debug!(
-                    sock = display(self.socket_path.display()),
-                    err = debug(&err),
-                    "local chunk socket unavailable"
-                );
-                return Err(err);
-            }
-            Err(_) => return Err(timeout_error("local connect")),
-        };
+        let session = self.session().await?;
         let mut payload = Vec::with_capacity(checksums.len() * 33);
         for checksum in checksums {
             payload.push(checksum.method.into());
@@ -2541,6 +2563,17 @@ where
 }
 
 impl ChunkIndexControl for LocalChunkClient {
+    fn register_cached_chunks(&self, checksums: Vec<CheckSum>) {
+        let tx = self
+            .registrations
+            .get_or_init(|| self.start_registrations());
+        if tx.try_send(checksums).is_err() {
+            self.rpc
+                .metrics
+                .record_request("register_batch", "dropped", 0.0);
+        }
+    }
+
     fn register_chunk(&self, checksum: &CheckSum) -> bool {
         self.register_local_chunk(checksum)
     }

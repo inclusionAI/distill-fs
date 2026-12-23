@@ -384,3 +384,67 @@ fn idle_sessions_do_not_block_new_requests_or_shutdown() {
     wait_until(|| handle.is_finished());
     handle.join().unwrap();
 }
+
+#[test]
+fn cache_commit_and_shutdown_do_not_wait_for_registration_reply() {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc::channel;
+
+    let dir = TempDir::new().unwrap();
+    let sock = dir.path().join("server.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let client = LocalChunkClient::new(PeerRuntime::new().unwrap(), &sock, Duration::from_secs(10));
+    let db = ChunkDB::new_with_index_ctl(dir.path(), Some(Arc::new(client))).unwrap();
+    let data = b"cache admission";
+    let key = CheckSum::from_data(data, CheckSumMethod::Blake3);
+    let (committed, commit) = channel();
+    let (release, quit) = channel();
+    let (finished, exit) = channel();
+    let worker = thread::spawn(move || {
+        db.add_cache_chunks(
+            vec![(key, Arc::new(data.to_vec()))],
+            vec![],
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        committed.send(db.has_chunk(&key).unwrap()).unwrap();
+        quit.recv().unwrap();
+        // Fill the registration queue while the first RPC is outstanding.
+        // The next cache write must still commit.
+        for i in 0..=REGISTRATION_QUEUE_BATCHES {
+            let bytes = i.to_le_bytes().to_vec();
+            let key = CheckSum::from_data(&bytes, CheckSumMethod::Blake3);
+            db.add_cache_chunks(
+                vec![(key, Arc::new(bytes))],
+                vec![],
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+            assert!(db.has_chunk(&key).unwrap());
+        }
+        drop(db);
+        finished.send(()).unwrap();
+    });
+
+    // Withhold the reply until both the local commit and shutdown finish.
+    listener.set_nonblocking(true).unwrap();
+    let mut stream = None;
+    wait_until(|| {
+        stream = listener.accept().ok().map(|(s, _)| s);
+        stream.is_some()
+    });
+    let mut stream = stream.unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut frame = [0; REQUEST_LEN + 33];
+    stream.read_exact(&mut frame).unwrap();
+    let request = Request::decode(frame[..REQUEST_LEN].try_into().unwrap()).unwrap();
+    assert_eq!(request.message_type, MessageType::RegisterChunks);
+    assert_eq!(&frame[REQUEST_LEN + 1..], &key.raw);
+    assert!(commit.recv_timeout(Duration::from_secs(2)).unwrap());
+    release.send(()).unwrap();
+    exit.recv_timeout(Duration::from_secs(2)).unwrap();
+    worker.join().unwrap();
+}

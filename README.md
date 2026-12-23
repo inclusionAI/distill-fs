@@ -298,6 +298,14 @@ available. On a miss, timeout, invalid reply or chunk over the 4 MiB wire
 limit the mount continues with its usual backend. A timeout opens the
 read client's circuit breaker independently of chunk registration.
 
+For RAFS cache backfill, the local commit releases the writer without
+waiting for a peer registration reply. One task on the existing runtime
+coalesces up to 64 queued batches of digests. A full queue or shutdown can
+drop an ownership hint. The local chunk stays available. With a shared
+ChunkDB and index maintenance enabled, the server's startup scan and
+periodic repair can publish missed owners. Explicit writes and GC keep
+their synchronous index operations.
+
 ### Peer configuration
 
 There are two peer-discovery modes:

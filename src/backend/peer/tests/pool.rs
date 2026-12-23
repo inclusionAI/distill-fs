@@ -87,11 +87,11 @@ fn test_local_chunk_client_reuses_unix_connection() {
 
     let checksum = CheckSum::from_data(b"reuse-local", CheckSumMethod::Blake3);
     let mut client = LocalChunkClient::new(runtime, &sock, Duration::from_millis(300));
-    client.pool = Arc::new(UnixConnPool::with_config(short_pool_config()));
+    client.rpc.pool = Arc::new(UnixConnPool::with_config(short_pool_config()));
 
     assert!(client.register_local_chunk(&checksum));
     assert!(client.unregister_local_chunk(&checksum));
-    assert_eq!(client.pool.connect_count(), 1);
+    assert_eq!(client.rpc.pool.connect_count(), 1);
 
     shutdown.shutdown();
     handle.join().unwrap();
@@ -116,13 +116,14 @@ fn test_local_chunk_client_prunes_idle_connections_to_minimum() {
     wait_until(|| sock.exists());
 
     let mut client = LocalChunkClient::new(runtime.clone(), &sock, Duration::from_millis(300));
-    client.pool = Arc::new(UnixConnPool::with_config(short_pool_config()));
+    client.rpc.pool = Arc::new(UnixConnPool::with_config(short_pool_config()));
 
     runtime.block_on(async {
         let first = client
+            .rpc
             .pool
             .acquire(|| async {
-                let stream = UnixStream::connect(&client.socket_path).await?;
+                let stream = UnixStream::connect(&client.rpc.socket_path).await?;
                 Ok(MultiplexedSession::from_unix(stream))
             })
             .await
@@ -131,9 +132,10 @@ fn test_local_chunk_client_prunes_idle_connections_to_minimum() {
             .inflight
             .store(SESSION_MAX_INFLIGHT, Ordering::Relaxed);
         let second = client
+            .rpc
             .pool
             .acquire(|| async {
-                let stream = UnixStream::connect(&client.socket_path).await?;
+                let stream = UnixStream::connect(&client.rpc.socket_path).await?;
                 Ok(MultiplexedSession::from_unix(stream))
             })
             .await
@@ -141,25 +143,26 @@ fn test_local_chunk_client_prunes_idle_connections_to_minimum() {
         first.inflight.store(0, Ordering::Relaxed);
         drop(first);
         drop(second);
-        client.pool.prune().await;
+        client.rpc.pool.prune().await;
     });
-    assert_eq!(runtime.block_on(client.pool.state_counts()), (2, 2));
+    assert_eq!(runtime.block_on(client.rpc.pool.state_counts()), (2, 2));
 
     thread::sleep(Duration::from_millis(80));
 
     runtime.block_on(async {
         let conn = client
+            .rpc
             .pool
             .acquire(|| async {
-                let stream = UnixStream::connect(&client.socket_path).await?;
+                let stream = UnixStream::connect(&client.rpc.socket_path).await?;
                 Ok(MultiplexedSession::from_unix(stream))
             })
             .await
             .unwrap();
         drop(conn);
-        client.pool.prune().await;
+        client.rpc.pool.prune().await;
     });
-    assert_eq!(runtime.block_on(client.pool.state_counts()), (1, 1));
+    assert_eq!(runtime.block_on(client.rpc.pool.state_counts()), (1, 1));
 
     shutdown.shutdown();
     handle.join().unwrap();
