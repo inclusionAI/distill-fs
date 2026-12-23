@@ -15,7 +15,7 @@
 #![cfg(target_os = "linux")]
 
 use crate::support::{wait_until, TestChunkIndex};
-use distill_fs::backend::chunkdb::{CheckSum, CheckSumMethod, ChunkDB};
+use distill_fs::backend::chunkdb::{CheckSum, CheckSumMethod, ChunkDB, ChunkIndexControl};
 use distill_fs::backend::peer::{
     ChunkServer, LocalChunkClient, PeerClient, PeerRuntime, StaticPeers,
 };
@@ -97,6 +97,12 @@ fn prefetch_chunk_via_local_client() {
     let local_client = LocalChunkClient::new(runtime, &local_sock, Duration::from_millis(300));
     assert!(local_client.prefetch_chunk_blocking(&checksum));
     assert_eq!(local_db.get_chunk(&checksum).unwrap().unwrap(), data);
+
+    // Local data is trusted, but a peer must supply the requested digest.
+    let wrong = CheckSum::from_data(b"other-bytes", CheckSumMethod::Blake3);
+    peer_db.add_chunk(&wrong, data).unwrap();
+    assert!(!local_client.prefetch_chunk_blocking(&wrong));
+    assert!(!local_db.has_chunk(&wrong).unwrap());
 
     local_shutdown.shutdown();
     peer_shutdown.shutdown();
@@ -183,6 +189,10 @@ fn chunk_server_register_unregister_via_local_client() {
     assert!(local_client.unregister_local_chunk(&checksum));
     assert_eq!(index.registered(), vec![checksum]);
     assert_eq!(index.unregistered(), vec![checksum]);
+
+    let cached = CheckSum::from_data(b"cached", CheckSumMethod::Blake3);
+    local_client.register_cached_chunks(vec![cached]);
+    wait_until(|| index.registered().contains(&cached));
 
     shutdown.shutdown();
     handle.join().unwrap();

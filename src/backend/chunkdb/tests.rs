@@ -54,7 +54,11 @@ fn expired_cache_backfill_releases_its_reservation() {
     assert!(other.try_reserve(1).is_none());
 
     let err = db
-        .add_cache_chunks(vec![(checksum, data)], vec![permit], Instant::now())
+        .add_cache_chunks(
+            vec![(checksum, Arc::new(data))],
+            vec![permit],
+            Instant::now(),
+        )
         .unwrap_err();
     assert_eq!(
         err.downcast_ref::<io::Error>().unwrap().kind(),
@@ -83,7 +87,7 @@ fn cache_backfill_expires_while_waiting_for_writer_lock() {
     let deadline = Instant::now() + Duration::from_secs(1);
     db.writer_channel.submit_high(WriteRequest::AddChunksBatch {
         batch: ChunkBatch {
-            chunks: vec![(checksum, data)],
+            chunks: vec![(checksum, Arc::new(data))],
             deadline: Some(deadline),
             _permits: vec![permit],
         },
@@ -115,7 +119,7 @@ fn cache_backfill_expires_while_waiting_for_writer_lock() {
 }
 
 #[test]
-fn mount_shutdown_cancels_backfill_after_lock_acquisition() {
+fn queued_backfill_completes_when_writer_lock_is_released() {
     let dir = TempDir::new().unwrap();
     let db = ChunkDB::new(dir.path()).unwrap();
     let data = vec![1; 1024];
@@ -126,27 +130,18 @@ fn mount_shutdown_cancels_backfill_after_lock_acquisition() {
     let (reply, result) = mpsc::sync_channel(1);
     db.writer_channel.submit_high(WriteRequest::AddChunksBatch {
         batch: ChunkBatch {
-            chunks: vec![(cs, data.clone())],
+            chunks: vec![(cs, Arc::new(data.clone()))],
             deadline: Some(Instant::now() + Duration::from_secs(60)),
             _permits: Vec::new(),
         },
         reply,
     });
     started.recv_timeout(Duration::from_secs(5)).unwrap();
-    db.begin_mount_shutdown();
     drop(held);
-    let err = result
+    result
         .recv_timeout(Duration::from_secs(5))
         .unwrap()
-        .unwrap_err();
-    assert_eq!(
-        err.downcast_ref::<io::Error>().unwrap().kind(),
-        ErrorKind::Interrupted
-    );
-    assert!(!db.has_chunk(&cs).unwrap());
-
-    // Explicit writes retain their usual completion semantics.
-    db.add_chunks(vec![(cs, data)]).unwrap();
+        .unwrap();
     assert!(db.has_chunk(&cs).unwrap());
 }
 
@@ -728,7 +723,10 @@ fn batch_map_full_skips_gc_and_preserves_committed_chunks() {
     let permit = budget.try_reserve(bytes).unwrap();
     let err = db
         .add_cache_chunks(
-            chunks,
+            chunks
+                .into_iter()
+                .map(|(cs, data)| (cs, Arc::new(data)))
+                .collect(),
             vec![permit],
             Instant::now() + Duration::from_secs(10),
         )
@@ -945,4 +943,26 @@ fn small_capacity_gc_and_map_full_preserve_data_and_capacity() {
     db.add_chunk(&cs, data.clone()).unwrap();
     assert_eq!(db.get_chunk(&cs).unwrap(), Some(data));
     assert_eq!(db.env.info().map_size, 8 << 20);
+}
+
+#[test]
+fn recently_indexed_hit_does_not_wait_for_the_writer_on_shutdown() {
+    let dir = TempDir::new().unwrap();
+    let db = ChunkDB::new(dir.path()).unwrap();
+    let cs = CheckSum::from_data(b"hot", CheckSumMethod::Blake3);
+    db.add_chunk(&cs, b"hot".to_vec()).unwrap();
+    wait_for_access_time(&db, &cs.into()).unwrap();
+
+    let env = db.env.clone();
+    let lock = env.write_txn().unwrap();
+    assert!(db.with_chunk(&cs, |_| Ok(())).unwrap().is_some());
+    let (tx, rx) = mpsc::channel();
+    let shutdown = thread::spawn(move || {
+        drop(db);
+        tx.send(()).unwrap();
+    });
+    let result = rx.recv_timeout(Duration::from_secs(2));
+    drop(lock);
+    shutdown.join().unwrap();
+    result.expect("a recent hit should not need a write transaction");
 }

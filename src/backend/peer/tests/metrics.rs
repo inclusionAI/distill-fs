@@ -310,7 +310,7 @@ fn test_local_control_metrics_emit_op_and_result() {
 
     let checksum = CheckSum::from_data(b"local-metrics", CheckSumMethod::Blake3);
     let mut client = LocalChunkClient::new(runtime, &sock, Duration::from_millis(300));
-    client.metrics = LocalClientMetrics::new(&harness.meter("distill_fs.local.test"));
+    client.rpc.metrics = LocalClientMetrics::new(&harness.meter("distill_fs.local.test"));
 
     assert!(!client.prefetch_chunk_blocking(&checksum));
     assert!(client.register_local_chunk(&checksum));

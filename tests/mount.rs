@@ -33,13 +33,20 @@ fn init_tracing() {
         .try_init();
 }
 
+#[derive(Default)]
 struct VecWriter {
+    calls: usize,
+    fail_first: bool,
     data: Vec<u8>,
     limit: usize,
 }
 
 impl Write for VecWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.calls += 1;
+        if self.fail_first && self.calls == 1 {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
         let n = buf.len().min(self.available_bytes());
         self.data.extend_from_slice(&buf[..n]);
         Ok(n)
@@ -244,10 +251,11 @@ fn nydus_direct_reads_file() {
     let index_dir = tempfile::TempDir::new_in(temp.path()).unwrap();
     let chunk_db = Arc::new(ChunkDB::new(chunk_dir.path()).unwrap());
     let index_db = Arc::new(IndexDB::open(index_dir.path()).unwrap());
+    let cache = tempfile::tempdir_in(&temp).unwrap();
     let image = distill_fs::image::nydus::NydusImage::new(
         &bootstrap,
         &config,
-        "",
+        cache.path().to_str().unwrap(),
         Some((chunk_db.clone(), index_db)),
         None,
     )
@@ -261,6 +269,7 @@ fn nydus_direct_reads_file() {
     let mut writer = VecWriter {
         data: Vec::new(),
         limit: usize::MAX,
+        ..Default::default()
     };
     let n = image
         .read(
@@ -277,6 +286,7 @@ fn nydus_direct_reads_file() {
     assert_eq!(n, expected.len());
     assert_eq!(writer.data, expected);
     drop(image);
+    assert_eq!(fs::read_dir(cache.path()).unwrap().count(), 0);
     let checksum = CheckSum::from_data(expected, CheckSumMethod::Blake3);
     assert!(chunk_db.has_chunk(&checksum).unwrap());
 }
@@ -400,14 +410,12 @@ fn nydus_sigterm_with_busy_writer(scenario: CacheScenario) {
         .status()
         .unwrap()
         .success());
-    assert!(mount.wait_for_exit().success());
-    assert!(!mnt.path().join("hello.txt").exists());
+    // Release the competing writer before waiting for the mount to drain.
     drop(held);
     drop(env);
-    let db = open();
-    assert_eq!(db.has_chunk(&checksum).unwrap(), cache_hit);
-    db.add_chunk(&checksum, expected.to_vec()).unwrap();
-    assert!(db.has_chunk(&checksum).unwrap());
+    assert!(mount.wait_for_exit().success());
+    assert!(!mnt.path().join("hello.txt").exists());
+    assert!(open().has_chunk(&checksum).unwrap());
 }
 
 fn fixture_blobs(temp: &tempfile::TempDir) -> Vec<String> {
@@ -424,10 +432,171 @@ fn read_range(image: &NydusImage, offset: u64, len: u32, limit: usize) -> io::Re
     let mut writer = VecWriter {
         data: Vec::new(),
         limit,
+        ..Default::default()
     };
     let n = image.read(&ctx, entry.inode, 0, &mut writer, len, offset, None, 0)?;
     assert_eq!(n, writer.data.len());
     Ok(writer.data)
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
+fn rafs_db_hit_preserves_writer_error() {
+    check_db_read(None);
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
+fn rafs_db_hit_rejects_short_and_long_values() {
+    for len in [512 << 10, (1 << 20) + 1] {
+        check_db_read(Some(len));
+    }
+}
+
+fn check_db_read(bad_len: Option<usize>) {
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let expected = vec![42; 1 << 20];
+    let key = CheckSum::from_data(&expected, CheckSumMethod::Blake3);
+    for version in ["5", "6"] {
+        let root = tempfile::tempdir().unwrap();
+        let chunks = tempfile::tempdir_in(&root).unwrap();
+        let index = tempfile::tempdir_in(&root).unwrap();
+        let db = Arc::new(ChunkDB::new(chunks.path()).unwrap());
+        let index = Arc::new(IndexDB::open(index.path()).unwrap());
+        let mut options = vec![
+            "--fs-version",
+            version,
+            "--digester",
+            "blake3",
+            "--chunk-size",
+            "0x100000",
+        ];
+        if version == "6" {
+            options.extend(["--features", "blob-toc"]);
+        }
+        let (boot, cfg) = build_nydus_fixture(&tool, &root, &expected, &options);
+        let image = NydusImage::new(&boot, &cfg, "", Some((db.clone(), index)), None).unwrap();
+        if let Some(len) = bad_len {
+            // The requested prefix fits in both malformed values.
+            db.add_chunk(&key, vec![17; len]).unwrap();
+            assert_eq!(
+                read_range(&image, 0, 4096, 4096).unwrap(),
+                &expected[..4096]
+            );
+        } else {
+            db.add_chunk(&key, expected.clone()).unwrap();
+            let ctx = Context::new();
+            let entry = image
+                .lookup(&ctx, fuse_backend_rs::abi::fuse_abi::ROOT_ID, c"hello.txt")
+                .unwrap();
+            let mut writer = VecWriter {
+                limit: 4096,
+                fail_first: true,
+                ..Default::default()
+            };
+            let result = image.read(&ctx, entry.inode, 0, &mut writer, 4096, 0, None, 0);
+            assert_eq!(writer.calls, 1);
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EIO));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
+fn rafs_reads_verified_peer_bytes_and_falls_back_on_bad_data() {
+    use distill_fs::backend::peer::{
+        ChunkServer, LocalChunkClient, PeerClient, PeerRuntime, StaticPeers,
+    };
+
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let runtime = PeerRuntime::new().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let db = Arc::new(ChunkDB::new(remote.path()).unwrap());
+    let expected = b"shared logical bytes";
+    let key = CheckSum::from_data(expected, CheckSumMethod::Blake3);
+    db.add_chunk(&key, expected.to_vec()).unwrap();
+    let bad = b"bad peer";
+    db.add_chunk(
+        &CheckSum::from_data(bad, CheckSumMethod::Blake3),
+        vec![0; bad.len()],
+    )
+    .unwrap();
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let server = ChunkServer::new(
+        runtime.clone(),
+        db,
+        addr,
+        remote.path().join("peer.sock"),
+        None,
+    )
+    .unwrap();
+    let peers = Arc::new(StaticPeers::new(vec![server.local_addr().unwrap()]));
+    let stop = server.shutdown_handle();
+    let handle = thread::spawn(move || server.run().unwrap());
+
+    for version in ["5", "6"] {
+        let root = tempfile::tempdir().unwrap();
+        let chunks = tempfile::tempdir_in(&root).unwrap();
+        let index = tempfile::tempdir_in(&root).unwrap();
+        let db = Arc::new(ChunkDB::new(chunks.path()).unwrap());
+        let index = Arc::new(IndexDB::open(index.path()).unwrap());
+        let sock = root.path().join("local.sock");
+        let peer = Arc::new(PeerClient::new(runtime.clone(), peers.clone()));
+        let local = ChunkServer::new(runtime.clone(), db.clone(), addr, &sock, Some(peer)).unwrap();
+        let local_addr = local.local_addr().unwrap();
+        let shutdown = local.shutdown_handle();
+        let task = thread::spawn(move || local.run().unwrap());
+        // TCP GetChunk must not forward a miss, even if this server has peers.
+        let tcp = PeerClient::new(
+            runtime.clone(),
+            Arc::new(StaticPeers::new(vec![local_addr])),
+        );
+        assert!(runtime.block_on(tcp.fetch_chunk(&key)).is_none());
+        let client = Arc::new(LocalChunkClient::new(
+            runtime.clone(),
+            &sock,
+            Duration::from_secs(2),
+        ));
+        let mut options = vec![
+            "--fs-version",
+            version,
+            "--compressor",
+            "none",
+            "--digester",
+            "blake3",
+        ];
+        if version == "6" {
+            options.extend(["--features", "blob-toc"]);
+        }
+        for bytes in [expected.as_slice(), bad.as_slice()] {
+            let fixture = tempfile::tempdir_in(&root).unwrap();
+            let (boot, cfg) = build_nydus_fixture(&tool, &fixture, bytes, &options);
+            if bytes == expected {
+                // Keep the metadata intact. Only the peer has the correct payload.
+                let blob = boot.parent().unwrap().join(&fixture_blobs(&fixture)[0]);
+                let mut data = fs::read(&blob).unwrap();
+                assert!(data.starts_with(bytes));
+                data[..bytes.len()].fill(0);
+                fs::write(blob, data).unwrap();
+            }
+            let image = NydusImage::new(
+                &boot,
+                &cfg,
+                "",
+                Some((db.clone(), index.clone())),
+                Some(client.clone()),
+            )
+            .unwrap();
+            assert_eq!(read_range(&image, 1, 3, 3).unwrap(), &bytes[1..4]);
+            drop(image);
+            let checksum = CheckSum::from_data(bytes, CheckSumMethod::Blake3);
+            assert_eq!(db.get_chunk(&checksum).unwrap().unwrap(), bytes);
+        }
+        shutdown.shutdown();
+        task.join().unwrap();
+    }
+    stop.shutdown();
+    handle.join().unwrap();
 }
 
 #[test]
@@ -475,7 +644,7 @@ fn nydus_directory_entries_match_lookup_and_getattr() -> io::Result<()> {
 
 #[test]
 #[ignore = "requires nydus-image v2.4.0"]
-fn v6_shared_chunks_require_verified_plaintext() {
+fn v6_uses_authenticated_keys_and_trusts_local_data() {
     let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
     let root = tempfile::tempdir().unwrap();
     fs::create_dir(root.path().join("chunks")).unwrap();
@@ -502,7 +671,7 @@ fn v6_shared_chunks_require_verified_plaintext() {
     drop(image);
     assert!(
         db.has_chunk(&checksum).unwrap(),
-        "a partial read backfills the verified whole chunk"
+        "a partial read backfills the whole chunk"
     );
 
     // A different blob contains the same chunk. Damage just its uncompressed
@@ -522,16 +691,50 @@ fn v6_shared_chunks_require_verified_plaintext() {
     let image = open(&boot, &cfg);
     assert_eq!(read_range(&image, 0, 1000, usize::MAX).unwrap(), expected);
     drop(image);
-    let image = NydusImage::new(&boot, &cfg, "", None, None).unwrap();
-    assert!(read_range(&image, 0, 10, usize::MAX).is_err());
-    drop(image);
 
-    // Existing databases can contain invalid values under a valid digest.
-    fs::create_dir(root.path().join("other-chunks")).unwrap();
-    let other_db = Arc::new(ChunkDB::new(root.path().join("other-chunks")).unwrap());
-    other_db
-        .add_chunk(&checksum, vec![0; expected.len()])
-        .unwrap();
+    // Reject damaged bytes before either the recent cache or ChunkDB sees them.
+    let checked = tempfile::tempdir_in(&root).unwrap();
+    let checked_db = Arc::new(ChunkDB::new(checked.path()).unwrap());
+    let image = NydusImage::new(
+        &boot,
+        &cfg,
+        "",
+        Some((checked_db.clone(), index.clone())),
+        None,
+    )
+    .unwrap()
+    .with_origin_verification(true);
+    for _ in 0..2 {
+        assert_eq!(
+            read_range(&image, 0, 10, usize::MAX).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+    drop(image);
+    assert!(!checked_db.has_chunk(&checksum).unwrap());
+
+    // As in v5, a local miss uses the backend bytes under the metadata key.
+    let mut changed = expected.to_vec();
+    changed[0] ^= 1;
+    let chunks = tempfile::tempdir_in(&root).unwrap();
+    let other_db = Arc::new(ChunkDB::new(chunks.path()).unwrap());
+    let image = NydusImage::new(
+        &boot,
+        &cfg,
+        "",
+        Some((other_db.clone(), index.clone())),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_range(&image, 0, 10, usize::MAX).unwrap(),
+        &changed[..10]
+    );
+    drop(image);
+    assert_eq!(other_db.get_chunk(&checksum).unwrap().unwrap(), changed);
+
+    // Read the first (unchanged) image through the same DB. A local hit
+    // returns the mapped range even if its contents differ from the origin.
     let image = NydusImage::new(
         first.path().join("artifacts/bootstrap"),
         first.path().join("backend.json"),
@@ -540,10 +743,146 @@ fn v6_shared_chunks_require_verified_plaintext() {
         None,
     )
     .unwrap();
-    assert_eq!(
-        read_range(&image, 4, 9, usize::MAX).unwrap(),
-        &expected[4..13]
+    assert_eq!(read_range(&image, 0, 9, usize::MAX).unwrap(), &changed[..9]);
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
+fn v6_reuses_and_repairs_cached_metadata() {
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let data = b"cached RAFS v6 metadata";
+    let (boot, cfg) = build_nydus_fixture(
+        &tool,
+        &root,
+        data,
+        &["--fs-version", "6", "--features", "blob-toc"],
     );
+    let cache = tempfile::tempdir_in(&root).unwrap();
+    let chunks = tempfile::tempdir_in(&root).unwrap();
+    let read = || {
+        let index = tempfile::tempdir_in(&root).unwrap();
+        let db = Arc::new(ChunkDB::new(chunks.path()).unwrap());
+        let index = Arc::new(IndexDB::open(index.path()).unwrap());
+        let image = NydusImage::new(
+            &boot,
+            &cfg,
+            cache.path().to_str().unwrap(),
+            Some((db, index)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(read_range(&image, 0, 100, usize::MAX).unwrap(), data);
+    };
+    read();
+    let id = &fixture_blobs(&root)[0];
+    let path = cache.path().join("rafs-v6").join(id);
+    // The Nydus device creates a sparse file even in metadata-only use.
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(
+        fs::metadata(path.with_extension("blob.data"))
+            .unwrap()
+            .blocks(),
+        0
+    );
+    let table = path.with_extension("digests");
+    let toc = path.with_extension("toc");
+    let digest = fs::read(&table).unwrap();
+    let header = fs::read(&toc).unwrap();
+    fs::write(&table, vec![0; digest.len()]).unwrap();
+    fs::write(&toc, vec![0; header.len()]).unwrap();
+    read();
+    assert_eq!(fs::read(table).unwrap(), digest);
+    assert_eq!(fs::read(toc).unwrap(), header);
+
+    // A same-size but unreadable origin must not be needed after remount.
+    let blob = boot.parent().unwrap().join(id);
+    let size = fs::metadata(&blob).unwrap().len();
+    fs::File::create(blob).unwrap().set_len(size).unwrap();
+    read();
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
+fn v6_rejects_a_damaged_digest_table_before_backfill() {
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let data = b"v6 metadata test";
+    let key = CheckSum::from_data(data, CheckSumMethod::Blake3);
+    let (boot, cfg) = build_nydus_fixture(
+        &tool,
+        &root,
+        data,
+        &["--fs-version", "6", "--features", "blob-toc"],
+    );
+    let blob = boot.parent().unwrap().join(&fixture_blobs(&root)[0]);
+    let mut bytes = fs::read(&blob).unwrap();
+    let digest = blake3::hash(data);
+    let pos = bytes
+        .windows(32)
+        .position(|v| v == digest.as_bytes())
+        .unwrap();
+    bytes[pos] ^= 1;
+    fs::write(blob, bytes).unwrap();
+
+    let chunks = tempfile::tempdir_in(&root).unwrap();
+    let index = tempfile::tempdir_in(&root).unwrap();
+    let db = Arc::new(ChunkDB::new(chunks.path()).unwrap());
+    let index = Arc::new(IndexDB::open(index.path()).unwrap());
+    let image = NydusImage::new(&boot, &cfg, "", Some((db.clone(), index)), None).unwrap();
+    assert!(read_range(&image, 0, 4, usize::MAX).is_err());
+    drop(image);
+    assert!(!db.has_chunk(&key).unwrap());
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
+fn v6_concurrent_ranges_survive_eviction_and_reopen() {
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let chunk = 65536;
+    let data: Vec<_> = (0..(20 * chunk + 357))
+        .map(|i| (i / chunk + i % 251) as u8)
+        .collect();
+    let (boot, cfg) = build_nydus_fixture(
+        &tool,
+        &root,
+        &data,
+        &[
+            "--fs-version",
+            "6",
+            "--features",
+            "blob-toc",
+            "--compressor",
+            "zstd",
+            "--chunk-size",
+            "0x10000",
+        ],
+    );
+    fs::create_dir(root.path().join("chunks")).unwrap();
+    fs::create_dir(root.path().join("index")).unwrap();
+    let db = Arc::new(ChunkDB::new(root.path().join("chunks")).unwrap());
+    let index = Arc::new(IndexDB::open(root.path().join("index")).unwrap());
+    for _ in 0..2 {
+        let image =
+            NydusImage::new(&boot, &cfg, "", Some((db.clone(), index.clone())), None).unwrap();
+        thread::scope(|scope| {
+            for i in 0..4 {
+                let image = &image;
+                let data = &data;
+                scope.spawn(move || {
+                    for n in (1..=20).chain([1]) {
+                        let offset = n * chunk - 257 + i;
+                        let end = (offset + 1024).min(data.len());
+                        assert_eq!(
+                            read_range(image, offset as u64, 1024, usize::MAX).unwrap(),
+                            &data[offset..end]
+                        );
+                    }
+                });
+            }
+        });
+    }
 }
 
 #[test]
@@ -784,4 +1123,121 @@ fn v6_rejects_tarfs_at_mount() {
         error.downcast_ref::<io::Error>().unwrap().kind(),
         io::ErrorKind::Unsupported
     );
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
+fn verified_read_recovers_after_origin_repair() {
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    for (version, offset) in [("5", 0), ("6", 0), ("6", 128 << 10)] {
+        let root = tempfile::tempdir().unwrap();
+        let mut data = vec![42; if offset == 0 { 1 << 20 } else { 2 * offset }];
+        data[..offset].fill(13);
+        let mut options = vec![
+            "--fs-version",
+            version,
+            "--compressor",
+            "none",
+            "--digester",
+            "sha256",
+        ];
+        if version == "6" {
+            options.extend(["--features", "blob-toc"]);
+        }
+        if offset != 0 {
+            options.extend(["--chunk-size", "0x20000"]);
+        }
+        let (boot, cfg) = build_nydus_fixture(&tool, &root, &data, &options);
+        let blob = boot.parent().unwrap().join(&fixture_blobs(&root)[0]);
+        let mut bytes = fs::read(&blob).unwrap();
+        assert!(bytes.starts_with(&data));
+        bytes[offset] ^= 1;
+        fs::write(&blob, &bytes).unwrap();
+
+        let cache = tempfile::tempdir_in(&root).unwrap();
+        let chunks = tempfile::tempdir_in(&root).unwrap();
+        let index = tempfile::tempdir_in(&root).unwrap();
+        let db = Arc::new(ChunkDB::new(chunks.path()).unwrap());
+        let index = Arc::new(IndexDB::open(index.path()).unwrap());
+        let open = |db| {
+            NydusImage::new(
+                &boot,
+                &cfg,
+                cache.path().to_str().unwrap(),
+                Some((db, index.clone())),
+                None,
+            )
+            .unwrap()
+        };
+        let expected = &data[offset..];
+        let key = CheckSum::from_data(expected, CheckSumMethod::Sha256);
+        let image = open(db.clone()).with_origin_verification(true);
+        if offset != 0 {
+            // The first read also fetches its damaged neighbor.
+            assert_eq!(read_range(&image, 0, 1, usize::MAX).unwrap(), [13]);
+        }
+        let read = |image: &NydusImage| read_range(image, offset as u64, 4096, usize::MAX);
+        assert_eq!(read(&image).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(!db.has_chunk(&key).unwrap());
+        bytes[offset] ^= 1;
+        fs::write(&blob, bytes).unwrap();
+        assert_eq!(read(&image).unwrap(), &expected[..4096]);
+        drop(image);
+        assert_eq!(db.get_chunk(&key).unwrap().unwrap(), expected);
+
+        // A default reader with a fresh DB must not inherit rejected bytes.
+        let fresh = tempfile::tempdir_in(&root).unwrap();
+        let fresh = Arc::new(ChunkDB::new(fresh.path()).unwrap());
+        let image = open(fresh.clone());
+        assert_eq!(read(&image).unwrap(), &expected[..4096]);
+        drop(image);
+        assert_eq!(fresh.get_chunk(&key).unwrap().unwrap(), expected);
+    }
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
+fn v6_native_reader_recovers_from_damaged_filecache() {
+    use std::os::unix::fs::FileExt;
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let data = b"native v6 filecache data";
+    let (boot, cfg) = build_nydus_fixture(
+        &tool,
+        &root,
+        data,
+        &[
+            "--fs-version",
+            "6",
+            "--features",
+            "blob-toc",
+            "--compressor",
+            "none",
+        ],
+    );
+    let cache = tempfile::tempdir_in(&root).unwrap();
+    let path = cache
+        .path()
+        .join("rafs-v6")
+        .join(&fixture_blobs(&root)[0])
+        .with_extension("blob.data");
+    let read = || {
+        let image =
+            NydusImage::new(&boot, &cfg, cache.path().to_str().unwrap(), None, None).unwrap();
+        assert_eq!(read_range(&image, 0, 100, usize::MAX).unwrap(), data);
+        // Native filecache writes run asynchronously.
+        let start = Instant::now();
+        while !fs::read(&path).unwrap().starts_with(data) {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    read();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all_at(b"X", 0)
+        .unwrap();
+    read();
 }

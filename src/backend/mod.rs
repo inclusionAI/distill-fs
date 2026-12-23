@@ -51,6 +51,12 @@ pub(crate) fn slow_write_txn<'e>(
 
 pub trait Backend: Debug + Sync + Send {
     fn size(&self) -> u64;
+
+    /// A cache hint for deciding whether to skip a remote lookup.
+    fn is_cached(&self, _off: usize, _len: usize) -> bool {
+        false
+    }
+
     fn fetch(&self, off: usize, data: &mut [u8]) -> std::io::Result<usize>;
 
     #[allow(dead_code)]
@@ -73,6 +79,10 @@ pub trait BackendEx: Backend {
 impl<T: Backend> Backend for Arc<T> {
     fn size(&self) -> u64 {
         (**self).size()
+    }
+
+    fn is_cached(&self, off: usize, len: usize) -> bool {
+        (**self).is_cached(off, len)
     }
 
     fn fetch(&self, off: usize, data: &mut [u8]) -> std::io::Result<usize> {

@@ -34,7 +34,6 @@ use std::fmt::{Display, Formatter};
 use std::io::{self, ErrorKind, Write};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -153,6 +152,10 @@ pub trait ChunkIndexControl: Send + Sync {
         checksums
             .iter()
             .all(|checksum| self.register_chunk(checksum))
+    }
+    // Optional cache admissions may publish ownership asynchronously.
+    fn register_cached_chunks(&self, checksums: Vec<CheckSum>) {
+        let _ = self.register_chunks(&checksums);
     }
     fn unregister_chunk(&self, checksum: &CheckSum) -> bool;
     fn unregister_chunks(&self, checksums: &[CheckSum]) -> bool {
@@ -324,6 +327,12 @@ pub struct GcDeleteResult {
     pub checksums: Vec<CheckSum>,
 }
 
+impl AccessTime {
+    fn is_recent(self, now: u64) -> bool {
+        now.saturating_sub(self.secs) < ACCESS_UPDATE_MIN_INTERVAL_SECS
+    }
+}
+
 impl<'a> BytesEncode<'a> for AccessTime {
     type EItem = AccessTime;
 
@@ -428,7 +437,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc;
 
 struct ChunkBatch {
-    chunks: Vec<(CheckSum, Vec<u8>)>,
+    chunks: Vec<(CheckSum, Arc<Vec<u8>>)>,
     deadline: Option<Instant>,
     #[cfg(target_os = "linux")]
     // Drop the payloads before returning their reservations.
@@ -465,7 +474,6 @@ struct WriteQueue {
 struct WriterChannel {
     inner: Mutex<WriteQueue>,
     cond: Condvar,
-    mount_stopping: AtomicBool,
     #[cfg(test)]
     before_batch_write_txn: Mutex<Option<mpsc::Sender<()>>>,
 }
@@ -475,7 +483,6 @@ impl Default for WriterChannel {
         Self {
             inner: Mutex::new(WriteQueue::default()),
             cond: Condvar::new(),
-            mount_stopping: AtomicBool::new(false),
             #[cfg(test)]
             before_batch_write_txn: Mutex::new(None),
         }
@@ -624,14 +631,17 @@ impl WriterThread {
     }
 
     fn commit_access_batch(&self, batch: &[CheckSumOnDisk], now: u64) {
-        if self.channel.mount_stopping.load(Relaxed) {
-            return;
+        // A warm batch can drain without competing for LMDB's single writer.
+        // Mixed batches still recheck timestamps under the write transaction.
+        if let Ok(txn) = self.env.read_txn() {
+            if batch.iter().all(
+                |cs| matches!(self.access_db.get(&txn, cs), Ok(Some(old)) if old.is_recent(now)),
+            ) {
+                return;
+            }
         }
         match slow_write_txn(&self.env, "WriterThread::access_update") {
             Ok(mut wtxn) => {
-                if self.channel.mount_stopping.load(Relaxed) {
-                    return;
-                }
                 for cs in batch {
                     if let Err(e) = ChunkDB::update_access(
                         &self.access_db,
@@ -691,16 +701,10 @@ impl WriterThread {
 
     fn do_add_chunks_sub_batch(
         &self,
-        batch: &[(CheckSum, Vec<u8>)],
+        batch: &[(CheckSum, Arc<Vec<u8>>)],
         deadline: Option<Instant>,
     ) -> anyhow::Result<()> {
         let check_deadline = || {
-            if deadline.is_some() && self.channel.mount_stopping.load(Relaxed) {
-                return Err(io::Error::new(
-                    ErrorKind::Interrupted,
-                    "Mount shutting down",
-                ));
-            }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(io::Error::new(
                     ErrorKind::TimedOut,
@@ -745,7 +749,11 @@ impl WriterThread {
         // A later sub-batch may fail. Publish each committed sub-batch immediately.
         if let Some(ctl) = &self.index_ctl {
             let checksums: Vec<CheckSum> = batch.iter().map(|(cs, _)| *cs).collect();
-            let _ = ctl.register_chunks(&checksums);
+            if deadline.is_some() {
+                ctl.register_cached_chunks(checksums);
+            } else {
+                let _ = ctl.register_chunks(&checksums);
+            }
         }
         self.channel
             .enqueue_access_many(batch.iter().map(|(cs, _)| CheckSumOnDisk::from(*cs)));
@@ -926,16 +934,6 @@ impl ChunkDB {
         Ok((data_db, access_db, access_index))
     }
 
-    // Only the single-mount CLI can cancel work for this entire writer.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn begin_mount_shutdown(&self) {
-        self.writer_channel.mount_stopping.store(true, Relaxed);
-    }
-
-    pub(crate) fn mount_stopping(&self) -> bool {
-        self.writer_channel.mount_stopping.load(Relaxed)
-    }
-
     pub fn clear_stale_readers(&self) -> anyhow::Result<usize> {
         Ok(self.env.clear_stale_readers()?)
     }
@@ -944,6 +942,21 @@ impl ChunkDB {
         let rtxn = self.env.read_txn()?;
         let cs_on_disk = CheckSumOnDisk::from(*cs);
         Ok(self.data_db.get(&rtxn, &cs_on_disk)?.is_some())
+    }
+
+    // Check a registration batch against one snapshot without touching the LRU.
+    pub(crate) fn remove_missing_chunks(
+        &self,
+        checksums: &mut Vec<CheckSum>,
+    ) -> anyhow::Result<Vec<CheckSum>> {
+        let txn = self.env.read_txn()?;
+        let mut missing = Vec::new();
+        for i in (0..checksums.len()).rev() {
+            if self.data_db.get(&txn, &checksums[i].into())?.is_none() {
+                missing.push(checksums.swap_remove(i));
+            }
+        }
+        Ok(missing)
     }
 
     pub fn add_chunk(&self, cs: &CheckSum, data: Vec<u8>) -> anyhow::Result<()> {
@@ -966,7 +979,10 @@ impl ChunkDB {
 
     pub fn add_chunks(&self, chunks: Vec<(CheckSum, Vec<u8>)>) -> anyhow::Result<()> {
         self.submit_chunks(ChunkBatch {
-            chunks,
+            chunks: chunks
+                .into_iter()
+                .map(|(cs, data)| (cs, Arc::new(data)))
+                .collect(),
             deadline: None,
             #[cfg(target_os = "linux")]
             _permits: Vec::new(),
@@ -981,7 +997,7 @@ impl ChunkDB {
     #[cfg(target_os = "linux")]
     pub(crate) fn add_cache_chunks(
         &self,
-        chunks: Vec<(CheckSum, Vec<u8>)>,
+        chunks: Vec<(CheckSum, Arc<Vec<u8>>)>,
         permits: Vec<CacheWritePermit>,
         deadline: Instant,
     ) -> anyhow::Result<()> {
@@ -1061,13 +1077,28 @@ impl ChunkDB {
     where
         F: FnOnce(&[u8]) -> io::Result<T>,
     {
+        self.with_checked_chunk_range(cs, start, len, None, f)
+    }
+
+    pub(crate) fn with_checked_chunk_range<F, T>(
+        &self,
+        cs: &CheckSum,
+        start: usize,
+        len: usize,
+        expected_len: Option<usize>,
+        f: F,
+    ) -> anyhow::Result<Option<T>>
+    where
+        F: FnOnce(&[u8]) -> io::Result<T>,
+    {
         let begin = Instant::now();
         let rtxn = self.env.read_txn()?;
         let cs_on_disk = CheckSumOnDisk::from(*cs);
         let result = match self.data_db.get(&rtxn, &cs_on_disk)? {
             Some(b) => {
-                let end = start + len;
-                if end > b.len() {
+                if expected_len.is_some_and(|whole| whole != b.len())
+                    || start.checked_add(len).is_none_or(|end| end > b.len())
+                {
                     let err =
                         Err(io::Error::new(ErrorKind::InvalidData, "Chunk range invalid").into());
                     drop(rtxn);
@@ -1075,7 +1106,7 @@ impl ChunkDB {
                         .record_get("error", begin.elapsed().as_secs_f64() * 1000.0, 0);
                     return err;
                 }
-                let res = f(&b[start..end])?;
+                let res = f(&b[start..start + len])?;
                 drop(rtxn);
                 self.enqueue_access_update(cs_on_disk);
                 Ok(Some((res, len)))
@@ -1242,7 +1273,7 @@ impl ChunkDB {
         now: u64,
     ) -> anyhow::Result<()> {
         if let Some(old) = access_db.get(wtxn, cs)? {
-            if now <= old.secs || now.saturating_sub(old.secs) < ACCESS_UPDATE_MIN_INTERVAL_SECS {
+            if old.is_recent(now) {
                 return Ok(());
             }
             let old_key = AccessKey::new(old.secs, *cs);
@@ -1456,12 +1487,8 @@ impl Drop for ChunkDB {
             q.stop = true;
         }
         self.writer_channel.cond.notify_one();
-        // The writer owns its LMDB environment and may still be waiting for
-        // another process, even when no backfill worker was started.
-        if !self.mount_stopping() {
-            if let Some(handle) = self.writer_handle.take() {
-                let _ = handle.join();
-            }
+        if let Some(handle) = self.writer_handle.take() {
+            let _ = handle.join();
         }
     }
 }

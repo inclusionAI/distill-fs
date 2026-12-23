@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -59,7 +59,9 @@ const HINT_MAX_RECENT: usize = 256;
 const HINT_TTL_SECS: u64 = 300;
 const HINT_GC_INTERVAL_SECS: u64 = 30;
 const MAX_CHUNK_PAYLOAD_SIZE: usize = CHUNK_SIZE;
-const DEFAULT_MAX_CONNECTIONS: usize = 8;
+// Unix misses may need a TCP peer. Give each transport its own budgets.
+const MAX_CONNECTIONS: usize = 1024;
+const MAX_ACTIVE_REQUESTS: usize = 8;
 const DISCOVERY_TTL_SECS: u64 = 60;
 const DISCOVERY_REFRESH_SECS: u64 = 20;
 const REDIS_REGISTER_BATCH_SIZE: usize = 1000;
@@ -71,6 +73,7 @@ const CONNECTION_POOL_MAX_SIZE: usize = 8;
 const CONNECTION_POOL_IDLE_TTL_SECS: u64 = 30;
 const SERVER_KEEPALIVE_IDLE_TIMEOUT_SECS: u64 = 30;
 const SESSION_MAX_INFLIGHT: usize = 32;
+const REGISTRATION_QUEUE_BATCHES: usize = 64;
 
 fn session_clock_base() -> Instant {
     static BASE: OnceLock<Instant> = OnceLock::new();
@@ -1087,7 +1090,12 @@ impl ResponseWriter {
         let mut cursor = VectoredWriteCursor::new(&header, payload);
         let mut scratch = [io::IoSlice::new(&[]), io::IoSlice::new(&[])];
         while !cursor.is_empty() {
-            self.writable().await?;
+            timeout(
+                Duration::from_secs(SERVER_KEEPALIVE_IDLE_TIMEOUT_SECS),
+                self.writable(),
+            )
+            .await
+            .map_err(|_| timeout_error("idle response writer"))??;
             let slices = cursor.fill_io_slices(&mut scratch);
             match self.try_write_vectored(slices) {
                 Ok(0) => {
@@ -1133,6 +1141,9 @@ pub trait PeerDiscovery: Send + Sync {
 
 #[async_trait]
 pub trait ChunkIndex: Send + Sync {
+    fn bind_chunk_db(&self, _db: &Arc<ChunkDB>) -> anyhow::Result<()> {
+        Ok(())
+    }
     async fn lookup_owners(&self, cs: &CheckSum) -> anyhow::Result<Vec<SocketAddr>>;
     async fn register(&self, cs: &CheckSum) -> anyhow::Result<()>;
     async fn register_batch(&self, checksums: &[CheckSum]) -> anyhow::Result<()>;
@@ -1293,6 +1304,8 @@ pub struct RedisChunkIndex {
     advertise_addr: SocketAddr,
     node_id: String,
     ttl_secs: u64,
+    // ChunkDB's writer can own this index through SyncChunkIndexControl.
+    local_db: OnceLock<Weak<ChunkDB>>,
     tracker: IndexTracker,
     register_script: redis::Script,
     metrics: ChunkIndexMetrics,
@@ -1324,6 +1337,7 @@ impl RedisChunkIndex {
             advertise_addr,
             node_id: node_id.to_string(),
             ttl_secs,
+            local_db: OnceLock::new(),
             tracker: IndexTracker::default(),
             register_script: redis::Script::new(REDIS_CHUNK_REGISTER_SCRIPT),
             metrics: ChunkIndexMetrics::new(&meter),
@@ -1419,8 +1433,26 @@ impl RedisChunkIndex {
     }
 
     async fn register_many(&self, checksums: &[CheckSum]) -> anyhow::Result<usize> {
+        let Some(local) = self.local_db.get() else {
+            return Ok(self.publish(checksums).await?.len());
+        };
+        let db = local.upgrade().context("local ChunkDB closed")?;
+        // Queued registrations and refresh snapshots can both outlive GC.
+        let mut live = checksums.to_vec();
+        let missing = db.remove_missing_chunks(&mut live)?;
+        self.unregister_many(&missing).await?;
+        let mut registered = self.publish(&live).await?;
+
+        // GC may have committed while Redis was processing the pipeline.
+        // Never hold an LMDB transaction across network I/O.
+        let evicted = db.remove_missing_chunks(&mut registered)?;
+        self.unregister_many(&evicted).await?;
+        Ok(registered.len())
+    }
+
+    async fn publish(&self, checksums: &[CheckSum]) -> anyhow::Result<Vec<CheckSum>> {
         if checksums.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let mode = if checksums.len() == 1 {
             "single"
@@ -1464,13 +1496,17 @@ impl RedisChunkIndex {
                     return Err(err.into());
                 }
             };
-            retained.extend(batch.iter().zip(results.into_iter()).filter_map(
-                |(checksum, result)| (result == 1).then_some(CheckSumOnDisk::from(*checksum)),
-            ));
+            retained.extend(
+                batch
+                    .iter()
+                    .zip(results.into_iter())
+                    .filter_map(|(checksum, result)| (result == 1).then_some(*checksum)),
+            );
         }
         let registered = retained.len();
         let dropped = checksums.len().saturating_sub(registered);
-        self.tracker.insert_many(retained);
+        self.tracker
+            .insert_many(retained.iter().copied().map(CheckSumOnDisk::from));
         if dropped > 0 {
             let tracker_size = self.tracker.len();
             if dropped * 4 >= checksums.len() {
@@ -1493,7 +1529,7 @@ impl RedisChunkIndex {
         }
         self.metrics
             .record_register_success(mode, registered as u64);
-        Ok(registered)
+        Ok(retained)
     }
 
     async fn unregister_many(&self, checksums: &[CheckSum]) -> anyhow::Result<()> {
@@ -1594,6 +1630,15 @@ impl RedisChunkIndex {
 
 #[async_trait]
 impl ChunkIndex for RedisChunkIndex {
+    fn bind_chunk_db(&self, db: &Arc<ChunkDB>) -> anyhow::Result<()> {
+        let local = self.local_db.get_or_init(|| Arc::downgrade(db));
+        anyhow::ensure!(
+            local.ptr_eq(&Arc::downgrade(db)),
+            "chunk index already bound to another database"
+        );
+        Ok(())
+    }
+
     async fn lookup_owners(&self, cs: &CheckSum) -> anyhow::Result<Vec<SocketAddr>> {
         self.resolve_owners(cs).await
     }
@@ -2048,6 +2093,11 @@ impl PeerClient {
         self.runtime.block_on(self.health_check(peer))
     }
 
+    async fn fetch_verified(&self, checksum: &CheckSum) -> Option<Vec<u8>> {
+        let data = self.fetch_chunk(checksum).await?;
+        (CheckSum::from_data(&data, checksum.method) == *checksum).then_some(data)
+    }
+
     pub async fn fetch_chunk(&self, checksum: &CheckSum) -> Option<Vec<u8>> {
         let begin_total = Instant::now();
         let (peers, source) = self.candidate_peers(checksum).await;
@@ -2244,6 +2294,14 @@ impl Clone for CircuitBreaker {
 #[derive(Debug, Clone)]
 pub struct LocalChunkClient {
     runtime: PeerRuntime,
+    rpc: LocalRpc,
+    registrations: OnceLock<mpsc::Sender<Vec<CheckSum>>>,
+}
+
+// Async tasks own the transport only. Holding the runtime here would
+// keep it alive through a pending RPC when the last mount exits.
+#[derive(Debug, Clone)]
+struct LocalRpc {
     socket_path: PathBuf,
     timeout: Duration,
     pool: Arc<UnixConnPool>,
@@ -2256,11 +2314,14 @@ impl LocalChunkClient {
         let meter = global::meter("distill_fs.local");
         Self {
             runtime,
-            socket_path: socket_path.as_ref().to_path_buf(),
-            timeout,
-            pool: Arc::new(UnixConnPool::default()),
-            metrics: LocalClientMetrics::new(&meter),
-            breaker: Arc::new(CircuitBreaker::new(CIRCUIT_BREAKER_COOLDOWN)),
+            registrations: OnceLock::new(),
+            rpc: LocalRpc {
+                socket_path: socket_path.as_ref().to_path_buf(),
+                timeout,
+                pool: Arc::new(UnixConnPool::default()),
+                metrics: LocalClientMetrics::new(&meter),
+                breaker: Arc::new(CircuitBreaker::new(CIRCUIT_BREAKER_COOLDOWN)),
+            },
         }
     }
 
@@ -2268,10 +2329,10 @@ impl LocalChunkClient {
     /// socket and updates the circuit breaker.  This keeps the FUSE I/O
     /// path from having to discover unavailability itself in most cases.
     pub fn start_health_checker(&self) {
-        let socket_path = self.socket_path.clone();
-        let timeout_dur = self.timeout;
-        let breaker = Arc::clone(&self.breaker);
-        let metrics = self.metrics.clone();
+        let socket_path = self.rpc.socket_path.clone();
+        let timeout_dur = self.rpc.timeout;
+        let breaker = Arc::clone(&self.rpc.breaker);
+        let metrics = self.rpc.metrics.clone();
         self.runtime.spawn(async move {
             let mut tick = interval(HEALTH_CHECK_INTERVAL);
             loop {
@@ -2301,7 +2362,7 @@ impl LocalChunkClient {
     }
 
     pub fn register_local_chunk(&self, checksum: &CheckSum) -> bool {
-        self.runtime.block_on(self.control_request(
+        self.runtime.block_on(self.rpc.control_request(
             "register",
             MessageType::RegisterChunk,
             checksum,
@@ -2309,7 +2370,7 @@ impl LocalChunkClient {
     }
 
     pub fn register_local_chunks(&self, checksums: &[CheckSum]) -> bool {
-        self.runtime.block_on(self.control_batch_request(
+        self.runtime.block_on(self.rpc.control_batch_request(
             "register_batch",
             MessageType::RegisterChunks,
             checksums,
@@ -2317,7 +2378,7 @@ impl LocalChunkClient {
     }
 
     pub fn unregister_local_chunk(&self, checksum: &CheckSum) -> bool {
-        self.runtime.block_on(self.control_request(
+        self.runtime.block_on(self.rpc.control_request(
             "unregister",
             MessageType::UnregisterChunk,
             checksum,
@@ -2325,7 +2386,7 @@ impl LocalChunkClient {
     }
 
     pub fn unregister_local_chunks(&self, checksums: &[CheckSum]) -> bool {
-        self.runtime.block_on(self.control_batch_request(
+        self.runtime.block_on(self.rpc.control_batch_request(
             "unregister_batch",
             MessageType::UnregisterChunks,
             checksums,
@@ -2333,14 +2394,83 @@ impl LocalChunkClient {
     }
 
     pub async fn prefetch_chunk(&self, checksum: &CheckSum) -> bool {
-        self.control_request("prefetch", MessageType::PrefetchChunk, checksum)
+        self.rpc
+            .control_request("prefetch", MessageType::PrefetchChunk, checksum)
             .await
     }
 
     #[allow(dead_code)]
     pub async fn health_check(&self) -> bool {
-        self.control_request("health_check", MessageType::HealthCheck, &CheckSum::empty())
+        self.rpc
+            .control_request("health_check", MessageType::HealthCheck, &CheckSum::empty())
             .await
+    }
+
+    // A slow foreground read closes its session on timeout. Keep it separate
+    // from registration and legacy prefetch, but reuse the Tokio runtime.
+    pub(crate) fn read_client(&self, timeout: Duration) -> Self {
+        Self::new(
+            self.runtime.clone(),
+            &self.rpc.socket_path,
+            timeout.min(self.rpc.timeout),
+        )
+    }
+
+    /// Only the Unix server may consult peers on GetChunk. Older servers
+    /// simply return a local miss, in which case RAFS reads the origin.
+    pub(crate) fn read_chunk_blocking(&self, checksum: &CheckSum, len: usize) -> Option<Vec<u8>> {
+        if len > MAX_CHUNK_PAYLOAD_SIZE || self.rpc.breaker.should_reject() {
+            return None;
+        }
+        self.runtime
+            .block_on(
+                self.rpc
+                    .request("get_chunk", MessageType::GetChunk, checksum),
+            )
+            .filter(|data| data.len() == len)
+    }
+
+    fn start_registrations(&self) -> mpsc::Sender<Vec<CheckSum>> {
+        // Each cache transaction submits at most 16 digests. A full queue
+        // drops hints, never data. The server reconciles missing owners.
+        let (tx, mut rx) = mpsc::channel::<Vec<CheckSum>>(REGISTRATION_QUEUE_BATCHES);
+        let rpc = self.rpc.clone();
+        self.runtime.spawn(async move {
+            while let Some(mut batch) = rx.recv().await {
+                for _ in 1..REGISTRATION_QUEUE_BATCHES {
+                    let Ok(more) = rx.try_recv() else { break };
+                    batch.extend(more);
+                }
+                rpc.control_batch_request("register_batch", MessageType::RegisterChunks, &batch)
+                    .await;
+            }
+        });
+        tx
+    }
+}
+
+impl LocalRpc {
+    async fn session(&self) -> io::Result<Arc<MultiplexedSession>> {
+        match timeout(
+            self.timeout,
+            self.pool.acquire(|| async {
+                let stream = UnixStream::connect(&self.socket_path).await?;
+                Ok(MultiplexedSession::from_unix(stream))
+            }),
+        )
+        .await
+        {
+            Ok(Ok(session)) => Ok(session),
+            Ok(Err(err)) => {
+                debug!(
+                    sock = display(self.socket_path.display()),
+                    err = debug(&err),
+                    "local chunk socket unavailable"
+                );
+                Err(err)
+            }
+            Err(_) => Err(timeout_error("local connect")),
+        }
     }
 
     async fn control_request(
@@ -2349,15 +2479,24 @@ impl LocalChunkClient {
         message_type: MessageType,
         checksum: &CheckSum,
     ) -> bool {
+        self.request(op, message_type, checksum).await.is_some()
+    }
+
+    async fn request(
+        &self,
+        op: &'static str,
+        message_type: MessageType,
+        checksum: &CheckSum,
+    ) -> Option<Vec<u8>> {
         if self.breaker.should_reject() {
             self.metrics.record_request(op, "circuit_open", 0.0);
-            return false;
+            return None;
         }
         let begin = Instant::now();
-        let result = self.send_control(message_type, checksum).await;
+        let result = self.send_request(message_type, checksum).await;
         let status = match &result {
-            Ok(true) => "hit",
-            Ok(false) => "miss",
+            Ok(Some(_)) => "hit",
+            Ok(None) => "miss",
             Err(err) if err.kind() == ErrorKind::TimedOut => "timeout",
             Err(_) => "error",
         };
@@ -2368,7 +2507,7 @@ impl LocalChunkClient {
         } else {
             self.breaker.record_failure();
         }
-        matches!(result, Ok(true))
+        result.ok().flatten()
     }
 
     async fn control_batch_request(
@@ -2399,39 +2538,20 @@ impl LocalChunkClient {
         matches!(result, Ok(true))
     }
 
-    async fn send_control(
+    async fn send_request(
         &self,
         message_type: MessageType,
         checksum: &CheckSum,
-    ) -> io::Result<bool> {
-        let session = match timeout(
-            self.timeout,
-            self.pool.acquire(|| async {
-                let stream = UnixStream::connect(&self.socket_path).await?;
-                Ok(MultiplexedSession::from_unix(stream))
-            }),
-        )
-        .await
-        {
-            Ok(Ok(session)) => session,
-            Ok(Err(err)) => {
-                debug!(
-                    sock = display(self.socket_path.display()),
-                    err = debug(&err),
-                    "local chunk socket unavailable"
-                );
-                return Err(err);
-            }
-            Err(_) => return Err(timeout_error("local connect")),
-        };
+    ) -> io::Result<Option<Vec<u8>>> {
+        let session = self.session().await?;
         let response = session
             .send_request(Request::whole_chunk(message_type, *checksum), self.timeout)
             .await;
         self.pool.prune().await;
         let response = response?;
         match response.status {
-            STATUS_HIT => Ok(true),
-            STATUS_MISS => Ok(false),
+            STATUS_HIT => Ok(Some(response.payload)),
+            STATUS_MISS => Ok(None),
             _ => Err(io::Error::other("local chunk server returned error")),
         }
     }
@@ -2444,26 +2564,7 @@ impl LocalChunkClient {
         if checksums.is_empty() {
             return Ok(true);
         }
-        let session = match timeout(
-            self.timeout,
-            self.pool.acquire(|| async {
-                let stream = UnixStream::connect(&self.socket_path).await?;
-                Ok(MultiplexedSession::from_unix(stream))
-            }),
-        )
-        .await
-        {
-            Ok(Ok(session)) => session,
-            Ok(Err(err)) => {
-                debug!(
-                    sock = display(self.socket_path.display()),
-                    err = debug(&err),
-                    "local chunk socket unavailable"
-                );
-                return Err(err);
-            }
-            Err(_) => return Err(timeout_error("local connect")),
-        };
+        let session = self.session().await?;
         let mut payload = Vec::with_capacity(checksums.len() * 33);
         for checksum in checksums {
             payload.push(checksum.method.into());
@@ -2487,7 +2588,7 @@ async fn read_checksum_batch<R>(reader: &mut R, count: usize) -> io::Result<Vec<
 where
     R: AsyncRead + Unpin,
 {
-    let mut checksums = Vec::with_capacity(count);
+    let mut checksums = Vec::with_capacity(count.min(INDEX_SYNC_BATCH_SIZE));
     let mut raw = [0_u8; 32];
     for _ in 0..count {
         let mut method = [0_u8; 1];
@@ -2499,6 +2600,17 @@ where
 }
 
 impl ChunkIndexControl for LocalChunkClient {
+    fn register_cached_chunks(&self, checksums: Vec<CheckSum>) {
+        let tx = self
+            .registrations
+            .get_or_init(|| self.start_registrations());
+        if tx.try_send(checksums).is_err() {
+            self.rpc
+                .metrics
+                .record_request("register_batch", "dropped", 0.0);
+        }
+    }
+
     fn register_chunk(&self, checksum: &CheckSum) -> bool {
         self.register_local_chunk(checksum)
     }
@@ -2565,7 +2677,6 @@ pub struct ChunkServer {
     unix_socket_path: PathBuf,
     shutdown: ShutdownHandle,
     peer_client: Option<Arc<PeerClient>>,
-    max_connections: usize,
     metrics: Arc<ChunkServerMetrics>,
 }
 
@@ -2602,6 +2713,12 @@ impl ChunkServer {
         tcp_listener.set_nonblocking(true)?;
         unix_listener.set_nonblocking(true)?;
 
+        if let Some(index) = peer_client
+            .as_ref()
+            .and_then(|client| client.chunk_index.as_ref())
+        {
+            index.bind_chunk_db(&chunk_db)?;
+        }
         let meter = global::meter("distill_fs.chunkserver");
         Ok(Self {
             runtime,
@@ -2611,7 +2728,6 @@ impl ChunkServer {
             unix_socket_path,
             shutdown: ShutdownHandle::new(),
             peer_client,
-            max_connections: DEFAULT_MAX_CONNECTIONS,
             metrics: Arc::new(ChunkServerMetrics::new(&meter)),
         })
     }
@@ -2635,7 +2751,6 @@ impl ChunkServer {
         let shutdown = self.shutdown.clone();
         let tcp_listener = TcpListener::from_std(self.tcp_listener.try_clone()?)?;
         let unix_listener = UnixListener::from_std(self.unix_listener.try_clone()?)?;
-        let semaphore = Arc::new(Semaphore::new(self.max_connections));
         self.run_index_sync();
 
         let gc_task = self
@@ -2665,14 +2780,12 @@ impl ChunkServer {
             chunk_db: Arc::clone(&self.chunk_db),
             peer_client: self.peer_client.clone(),
             metrics: Arc::clone(&self.metrics),
-            semaphore: Arc::clone(&semaphore),
             shutdown: shutdown.clone(),
         };
         let unix_accept = ConnectionAcceptor {
             chunk_db: Arc::clone(&self.chunk_db),
             peer_client: self.peer_client.clone(),
             metrics: Arc::clone(&self.metrics),
-            semaphore,
             shutdown: shutdown.clone(),
         };
         let tcp_task = tokio::spawn(tcp_accept.serve_tcp(tcp_listener));
@@ -2702,7 +2815,6 @@ struct ConnectionAcceptor {
     chunk_db: Arc<ChunkDB>,
     peer_client: Option<Arc<PeerClient>>,
     metrics: Arc<ChunkServerMetrics>,
-    semaphore: Arc<Semaphore>,
     shutdown: ShutdownHandle,
 }
 
@@ -2730,12 +2842,17 @@ impl ConnectionAcceptor {
         S: RequestStream,
         F: Fn(S) -> S,
     {
+        let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let requests = Arc::new(Semaphore::new(MAX_ACTIVE_REQUESTS));
         loop {
             tokio::select! {
                 _ = self.shutdown.wait() => break,
                 accepted = listener.accept_stream() => {
                     let stream = prepare(accepted?);
-                    let permit = self.semaphore.clone().acquire_owned().await.map_err(|_| io::Error::other("semaphore closed"))?;
+                    let Ok(permit) = connections.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let requests = requests.clone();
                     let request_handler = RequestHandler::new(
                         Arc::clone(&self.chunk_db),
                         self.peer_client.clone(),
@@ -2746,7 +2863,7 @@ impl ConnectionAcceptor {
                     tokio::spawn(async move {
                         let _permit = permit;
                         metrics.record_connection_delta(transport, 1);
-                        if let Err(err) = request_handler.handle(stream).await {
+                        if let Err(err) = request_handler.handle(stream, requests).await {
                             debug!(err = debug(err), "{transport} request failed");
                         }
                         metrics.record_connection_delta(transport, -1);
@@ -2790,29 +2907,50 @@ struct GetRequest<'a> {
 }
 
 impl GetRequest<'_> {
-    fn action(&self) -> ResponseAction {
+    async fn action(&self) -> ResponseAction {
         let begin = Instant::now();
-        match self.request.ensure_full_chunk() {
-            Ok(()) => ResponseAction::GetChunk {
-                request_id: self.request.request_id,
-                checksum: self.request.checksum,
-            },
-            Err(err) => {
-                debug!(err = debug(err), "invalid get request");
-                self.ctx.metrics.record_request(
-                    "get_chunk",
-                    "error",
-                    self.ctx.transport,
-                    begin.elapsed().as_secs_f64() * 1000.0,
-                    0,
-                );
-                ResponseAction::Immediate(WireResponse {
-                    request_id: self.request.request_id,
-                    status: STATUS_ERROR,
-                    payload: Vec::new(),
-                })
+        let request_id = self.request.request_id;
+        let checksum = self.request.checksum;
+        let (status, label, payload) = if let Err(err) = self.request.ensure_full_chunk() {
+            debug!(err = debug(err), "invalid get request");
+            (STATUS_ERROR, "error", Vec::new())
+        } else {
+            // TCP reads must stay local. Only a mount on the Unix socket can
+            // ask this server to fetch bytes from another node.
+            let Some(peer) = self
+                .ctx
+                .peer_client
+                .filter(|_| self.ctx.transport == "unix")
+            else {
+                return ResponseAction::GetChunk {
+                    request_id,
+                    checksum,
+                };
+            };
+            if !matches!(self.ctx.chunk_db.has_chunk(&checksum), Ok(false)) {
+                return ResponseAction::GetChunk {
+                    request_id,
+                    checksum,
+                };
             }
-        }
+            // The mount owns bounded backfill. Do not wait for an LMDB writer.
+            match peer.fetch_verified(&checksum).await {
+                Some(data) => (STATUS_HIT, "hit", data),
+                None => (STATUS_MISS, "miss", Vec::new()),
+            }
+        };
+        self.ctx.metrics.record_request(
+            "get_chunk",
+            label,
+            self.ctx.transport,
+            begin.elapsed().as_secs_f64() * 1000.0,
+            payload.len(),
+        );
+        ResponseAction::Immediate(WireResponse {
+            request_id,
+            status,
+            payload,
+        })
     }
 }
 
@@ -2862,13 +3000,9 @@ impl PrefetchRequest<'_> {
         let Some(peer_client) = ctx.peer_client else {
             return Ok(false);
         };
-        let Some(data) = peer_client.fetch_chunk(&request.checksum).await else {
+        let Some(data) = peer_client.fetch_verified(&request.checksum).await else {
             return Ok(false);
         };
-        let data_cs = CheckSum::from_data(&data, request.checksum.method);
-        if data_cs != request.checksum {
-            return Ok(false);
-        }
         block_in_place(|| ctx.chunk_db.add_chunk(&request.checksum, data))?;
         Ok(true)
     }
@@ -3078,17 +3212,18 @@ impl RequestHandler {
         }
     }
 
-    async fn handle<S>(self, stream: S) -> io::Result<()>
+    async fn handle<S>(self, stream: S, requests: Arc<Semaphore>) -> io::Result<()>
     where
         S: RequestStream,
     {
         let (mut reader, mut writer) = stream.into_request_parts();
-        let (response_tx, mut response_rx) = mpsc::unbounded_channel::<ResponseAction>();
+        let (response_tx, mut response_rx) =
+            mpsc::unbounded_channel::<(ResponseAction, tokio::sync::OwnedSemaphorePermit)>();
         let chunk_db = Arc::clone(&self.chunk_db);
         let metrics = Arc::clone(&self.metrics);
         let transport = self.transport;
         let writer_task = tokio::spawn(async move {
-            while let Some(action) = response_rx.recv().await {
+            while let Some((action, _permit)) = response_rx.recv().await {
                 match action {
                     ResponseAction::Immediate(response) => {
                         writer.write_response(&response).await?;
@@ -3178,6 +3313,9 @@ impl RequestHandler {
                 _ => None,
             };
             let inbound = InboundRequest { request, checksums };
+            // Admit complete requests before spawning. Hold the slot through
+            // the response so a slow reader cannot build an unbounded queue.
+            let permit = requests.clone().acquire_owned().await.unwrap();
             let chunk_db = Arc::clone(&self.chunk_db);
             let peer_client = self.peer_client.clone();
             let metrics = Arc::clone(&self.metrics);
@@ -3193,7 +3331,7 @@ impl RequestHandler {
                     transport,
                 };
                 let response = Self::process_request(&ctx, inbound).await;
-                let _ = response_tx.send(response);
+                let _ = response_tx.send((response, permit));
             });
         }
 
@@ -3207,7 +3345,7 @@ impl RequestHandler {
     async fn process_request(ctx: &RequestContext<'_>, inbound: InboundRequest) -> ResponseAction {
         let request = &inbound.request;
         match request.message_type {
-            MessageType::GetChunk => GetRequest { ctx, request }.action(),
+            MessageType::GetChunk => GetRequest { ctx, request }.action().await,
             MessageType::PrefetchChunk => {
                 ResponseAction::Immediate(PrefetchRequest { ctx, request }.process().await)
             }

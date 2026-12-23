@@ -48,23 +48,34 @@ RAFS images. The current implementation combines:
   byte-for-byte.
 - In Nydus mode, `--name` is still required by the CLI parser, but it is not
   used by the mounted filesystem.
-- RAFS v5 can use `--cache-dir` to cache blob ranges on disk or fetch ranges
-  directly from the backend. Its reader supports conventional unencrypted chunks.
+- With dedup enabled, RAFS v5 and eligible RAFS v6 blobs persist payloads
+  only in `ChunkDB`. Without dedup, v5 can use `--cache-dir` for blob ranges
+  or fetch them directly. Its reader supports conventional unencrypted chunks.
 - Native RAFS v6 uses the Nydus blob device and a writable filecache. With
   `--cache-dir`, mounts reuse the `rafs-v6/` subdirectory. With no directory,
   each mount creates a temporary filecache and removes it on graceful shutdown.
   Native digest-named blobs and batched chunks are supported. Encryption,
   tarfs/ZRan, separate metadata and external blobs are unsupported.
+- On graceful shutdown, the CLI joins the FUSE workers and drains queued
+  backfill and ChunkDB writes. Existing admission and expiration limits still
+  apply. A competing LMDB writer can delay process exit. Supervisors should
+  reap the process asynchronously and enforce their own shutdown timeout.
 - With dedup enabled, v6 shares plaintext across images only for blobs whose
   bootstrap authenticates the inline chunk-digest table through its blob ToC.
-  It verifies each complete logical chunk before serving a shared hit or adding
-  a new entry. Other v6 blobs use only their blob-specific filecache.
-- On Nydus shutdown, the CLI joins the FUSE workers, signals cancellation
-  of pending cache updates and detaches the backfill and ChunkDB writer
-  threads without waiting for them. If the mount exits immediately after
-  a read, a chunk may remain uncached and need to be fetched again on a
-  later read. Library callers still wait for backfill when dropping a
-  `NydusImage`.
+  Other v6 blobs use only their blob-specific filecache. Native reads
+  use Nydus digest validation when the blob supplies chunk digests.
+- By default, shared reads trust the blob backend and local caches. They use
+  the metadata digest as a key without rehashing the payload on local hits,
+  backend reads or backfill. Corrupt bytes can be returned and shared across
+  images. Use a shared ChunkDB only with trusted data sources and writers.
+  Remote peer fetches always verify the requested digest.
+- Set `--verify-rafs-origin` to verify decoded backend bytes
+  once per shared load on a ChunkDB miss, before serving or backfilling.
+  A mismatch fails the read and evicts overlapping read-ahead windows.
+  Retry after repairing the origin without clearing the cache directory
+  or remounting. Existing ChunkDB hits remain trusted. Enable
+  the flag on all writers and start with a clean DB if the old contents
+  are suspect. It has no effect without ChunkDB or a known logical digest.
 - `gc-chunk --dry-run` only skips deletion. It does not print a deletion plan.
 
 ## Build
@@ -260,6 +271,41 @@ If `--chunk-server-sock` is omitted, the Unix socket defaults to:
 Mount processes that use the same `chunk_db_dir` automatically default to that
 socket path too.
 
+The server admits complete requests independently of open connections.
+Unix and TCP each allow eight active requests and up to 1,024 open sockets.
+Idle pooled connections do not occupy request slots. A request keeps its
+slot through the response, limiting queued payloads for slow readers.
+
+### RAFS peer reads
+
+With ChunkDB enabled, v5 and eligible v6 blobs share logical chunks by
+digest and hash algorithm. Reads check recent data, ChunkDB and the local
+blob cache before asking the local chunk server. A peer can serve the same
+plaintext across formats without a blob range index. A v6 mount still needs
+its authenticated digest table. Blobs without one keep the native read path.
+
+A Unix socket GetChunk miss can fetch a whole chunk from a peer. The server
+verifies the payload before replying. The mount serves the requested range
+and queues bounded asynchronous backfill. TCP GetChunk stays local to avoid
+forwarding loops. The wire format is unchanged. An older local server
+returns a miss, so upgrade serve-chunk to enable logical peer reads.
+
+The mount option `--rafs-peer-timeout-ms` defaults to 25 ms and is capped
+by `--chunk-server-timeout-ms`. Set it to zero for fast local origins where
+peer lookup costs more than reading the blob. This option only controls
+logical reads. The existing v5 blob deduplication and prefetch path remains
+available. On a miss, timeout, invalid reply or chunk over the 4 MiB wire
+limit the mount continues with its usual backend. A timeout opens the
+read client's circuit breaker independently of chunk registration.
+
+For RAFS cache backfill, the local commit releases the writer without
+waiting for a peer registration reply. One task on the existing runtime
+coalesces up to 64 queued batches of digests. A full queue or shutdown can
+drop an ownership hint. The local chunk stays available. With a shared
+ChunkDB and index maintenance enabled, the server's startup scan and
+periodic repair can publish missed owners. Explicit writes and GC keep
+their synchronous index operations.
+
 ### Peer configuration
 
 There are two peer-discovery modes:
@@ -373,20 +419,26 @@ If the database has no access records yet, the access-time fields may be
 
 ### Nydus images
 
-For RAFS v5:
+With dedup enabled, RAFS v5 and eligible RAFS v6 blobs share decoded
+chunks by digest. Reads check recent chunks and ChunkDB, then a verified
+peer when configured and the range is unavailable locally. A miss reads
+from the backend and queues the decoded chunk for ChunkDB. Only the
+requested slice goes to FUSE.
 
-1. Resolve inodes from the RAFS bootstrap.
-2. For each file chunk, compute the expected checksum from RAFS metadata.
-3. Try `ChunkDB` first.
-4. On a miss, fetch the compressed chunk range from the backend or blob cache,
-   then decompress if necessary.
-5. Return the requested slice to FUSE and enqueue the full uncompressed chunk
-   for background storage in `ChunkDB`.
+RAFS v5 uses aligned 4 MiB backend reads when a cache directory is set.
+RAFS v6 uses the Nydus blob device to resolve file offsets, authenticates
+the ToC and digest table on first use, and uses the Nydus range planner
+with a 512 KiB target. The Nydus codec decodes individual chunks or
+batches. Only metadata is reused in `rafs-v6/` for eligible blobs. Nydus
+also creates a sparse data file which this path leaves unpopulated.
+Blobs without authenticated digests use the native filecache alone.
 
-For RAFS v6, the Nydus blob device resolves each requested range across
-logical chunks and data blobs. It handles filecache I/O and decompression.
-Shared ChunkDB entries use the digest algorithm and logical chunk boundaries
-of each eligible blob. Raw-image dedup uses fixed 4 MiB chunks.
+Merged reads are shared in memory for the lifetime of the mount. The
+read-ahead window retains up to 48 MiB for v5 (12 aligned blocks) or
+16 MiB for v6 across all blobs. Each mount can also retain 16 recent
+decoded chunks (8 MiB total). In-flight reads can outlive eviction.
+
+Raw-image dedup uses fixed 4 MiB chunks.
 
 ## Backend Configuration
 
