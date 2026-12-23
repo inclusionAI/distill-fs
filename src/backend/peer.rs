@@ -59,7 +59,9 @@ const HINT_MAX_RECENT: usize = 256;
 const HINT_TTL_SECS: u64 = 300;
 const HINT_GC_INTERVAL_SECS: u64 = 30;
 const MAX_CHUNK_PAYLOAD_SIZE: usize = CHUNK_SIZE;
-const DEFAULT_MAX_CONNECTIONS: usize = 8;
+// Unix misses may need a TCP peer. Give each transport its own budgets.
+const MAX_CONNECTIONS: usize = 1024;
+const MAX_ACTIVE_REQUESTS: usize = 8;
 const DISCOVERY_TTL_SECS: u64 = 60;
 const DISCOVERY_REFRESH_SECS: u64 = 20;
 const REDIS_REGISTER_BATCH_SIZE: usize = 1000;
@@ -1087,7 +1089,12 @@ impl ResponseWriter {
         let mut cursor = VectoredWriteCursor::new(&header, payload);
         let mut scratch = [io::IoSlice::new(&[]), io::IoSlice::new(&[])];
         while !cursor.is_empty() {
-            self.writable().await?;
+            timeout(
+                Duration::from_secs(SERVER_KEEPALIVE_IDLE_TIMEOUT_SECS),
+                self.writable(),
+            )
+            .await
+            .map_err(|_| timeout_error("idle response writer"))??;
             let slices = cursor.fill_io_slices(&mut scratch);
             match self.try_write_vectored(slices) {
                 Ok(0) => {
@@ -2522,7 +2529,7 @@ async fn read_checksum_batch<R>(reader: &mut R, count: usize) -> io::Result<Vec<
 where
     R: AsyncRead + Unpin,
 {
-    let mut checksums = Vec::with_capacity(count);
+    let mut checksums = Vec::with_capacity(count.min(INDEX_SYNC_BATCH_SIZE));
     let mut raw = [0_u8; 32];
     for _ in 0..count {
         let mut method = [0_u8; 1];
@@ -2600,7 +2607,6 @@ pub struct ChunkServer {
     unix_socket_path: PathBuf,
     shutdown: ShutdownHandle,
     peer_client: Option<Arc<PeerClient>>,
-    max_connections: usize,
     metrics: Arc<ChunkServerMetrics>,
 }
 
@@ -2646,7 +2652,6 @@ impl ChunkServer {
             unix_socket_path,
             shutdown: ShutdownHandle::new(),
             peer_client,
-            max_connections: DEFAULT_MAX_CONNECTIONS,
             metrics: Arc::new(ChunkServerMetrics::new(&meter)),
         })
     }
@@ -2670,7 +2675,6 @@ impl ChunkServer {
         let shutdown = self.shutdown.clone();
         let tcp_listener = TcpListener::from_std(self.tcp_listener.try_clone()?)?;
         let unix_listener = UnixListener::from_std(self.unix_listener.try_clone()?)?;
-        let semaphore = Arc::new(Semaphore::new(self.max_connections));
         self.run_index_sync();
 
         let gc_task = self
@@ -2700,14 +2704,12 @@ impl ChunkServer {
             chunk_db: Arc::clone(&self.chunk_db),
             peer_client: self.peer_client.clone(),
             metrics: Arc::clone(&self.metrics),
-            semaphore: Arc::clone(&semaphore),
             shutdown: shutdown.clone(),
         };
         let unix_accept = ConnectionAcceptor {
             chunk_db: Arc::clone(&self.chunk_db),
             peer_client: self.peer_client.clone(),
             metrics: Arc::clone(&self.metrics),
-            semaphore,
             shutdown: shutdown.clone(),
         };
         let tcp_task = tokio::spawn(tcp_accept.serve_tcp(tcp_listener));
@@ -2737,7 +2739,6 @@ struct ConnectionAcceptor {
     chunk_db: Arc<ChunkDB>,
     peer_client: Option<Arc<PeerClient>>,
     metrics: Arc<ChunkServerMetrics>,
-    semaphore: Arc<Semaphore>,
     shutdown: ShutdownHandle,
 }
 
@@ -2765,12 +2766,17 @@ impl ConnectionAcceptor {
         S: RequestStream,
         F: Fn(S) -> S,
     {
+        let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let requests = Arc::new(Semaphore::new(MAX_ACTIVE_REQUESTS));
         loop {
             tokio::select! {
                 _ = self.shutdown.wait() => break,
                 accepted = listener.accept_stream() => {
                     let stream = prepare(accepted?);
-                    let permit = self.semaphore.clone().acquire_owned().await.map_err(|_| io::Error::other("semaphore closed"))?;
+                    let Ok(permit) = connections.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let requests = requests.clone();
                     let request_handler = RequestHandler::new(
                         Arc::clone(&self.chunk_db),
                         self.peer_client.clone(),
@@ -2781,7 +2787,7 @@ impl ConnectionAcceptor {
                     tokio::spawn(async move {
                         let _permit = permit;
                         metrics.record_connection_delta(transport, 1);
-                        if let Err(err) = request_handler.handle(stream).await {
+                        if let Err(err) = request_handler.handle(stream, requests).await {
                             debug!(err = debug(err), "{transport} request failed");
                         }
                         metrics.record_connection_delta(transport, -1);
@@ -3130,17 +3136,18 @@ impl RequestHandler {
         }
     }
 
-    async fn handle<S>(self, stream: S) -> io::Result<()>
+    async fn handle<S>(self, stream: S, requests: Arc<Semaphore>) -> io::Result<()>
     where
         S: RequestStream,
     {
         let (mut reader, mut writer) = stream.into_request_parts();
-        let (response_tx, mut response_rx) = mpsc::unbounded_channel::<ResponseAction>();
+        let (response_tx, mut response_rx) =
+            mpsc::unbounded_channel::<(ResponseAction, tokio::sync::OwnedSemaphorePermit)>();
         let chunk_db = Arc::clone(&self.chunk_db);
         let metrics = Arc::clone(&self.metrics);
         let transport = self.transport;
         let writer_task = tokio::spawn(async move {
-            while let Some(action) = response_rx.recv().await {
+            while let Some((action, _permit)) = response_rx.recv().await {
                 match action {
                     ResponseAction::Immediate(response) => {
                         writer.write_response(&response).await?;
@@ -3230,6 +3237,9 @@ impl RequestHandler {
                 _ => None,
             };
             let inbound = InboundRequest { request, checksums };
+            // Admit complete requests before spawning. Hold the slot through
+            // the response so a slow reader cannot build an unbounded queue.
+            let permit = requests.clone().acquire_owned().await.unwrap();
             let chunk_db = Arc::clone(&self.chunk_db);
             let peer_client = self.peer_client.clone();
             let metrics = Arc::clone(&self.metrics);
@@ -3245,7 +3255,7 @@ impl RequestHandler {
                     transport,
                 };
                 let response = Self::process_request(&ctx, inbound).await;
-                let _ = response_tx.send(response);
+                let _ = response_tx.send((response, permit));
             });
         }
 

@@ -341,3 +341,46 @@ fn test_multiplexed_session_routes_out_of_order_responses() {
         server.await.unwrap();
     });
 }
+
+#[test]
+fn idle_sessions_do_not_block_new_requests_or_shutdown() {
+    let runtime = PeerRuntime::new().unwrap();
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(ChunkDB::new(dir.path()).unwrap());
+    let sock = dir.path().join("server.sock");
+    let server = ChunkServer::new(
+        runtime.clone(),
+        db,
+        "127.0.0.1:0".parse().unwrap(),
+        &sock,
+        None,
+    )
+    .unwrap();
+    let shutdown = server.shutdown_handle();
+    let addr = server.local_addr().unwrap();
+    let handle = thread::spawn(move || server.run().unwrap());
+    let ping = Request::whole_chunk(MessageType::HealthCheck, CheckSum::empty());
+    let mut idle = Vec::new();
+    for _ in 0..32 {
+        let mut stream = StdUnixStream::connect(&sock).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        ping.write_to_sync(&mut stream).unwrap();
+        assert_eq!(
+            WireResponse::read_from_sync(&mut stream).unwrap().status,
+            STATUS_HIT
+        );
+        idle.push(stream);
+    }
+    let mut tcp = StdTcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    ping.write_to_sync(&mut tcp).unwrap();
+    assert_eq!(
+        WireResponse::read_from_sync(&mut tcp).unwrap().status,
+        STATUS_HIT
+    );
+    shutdown.shutdown();
+    wait_until(|| handle.is_finished());
+    handle.join().unwrap();
+}

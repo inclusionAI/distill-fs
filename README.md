@@ -271,6 +271,11 @@ If `--chunk-server-sock` is omitted, the Unix socket defaults to:
 Mount processes that use the same `chunk_db_dir` automatically default to that
 socket path too.
 
+The server admits complete requests independently of open connections.
+Unix and TCP each allow eight active requests and up to 1,024 open sockets.
+Idle pooled connections do not occupy request slots. A request keeps its
+slot through the response, limiting queued payloads for slow readers.
+
 ### RAFS peer reads
 
 With ChunkDB enabled, v5 and eligible v6 blobs share logical chunks by
