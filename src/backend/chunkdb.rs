@@ -653,6 +653,11 @@ impl WriterThread {
         }
     }
 
+    fn live_page_limit(&self) -> usize {
+        let size = self.env.info().map_size;
+        size - size / 10
+    }
+
     // Check live pages inside LMDB's serialized write transaction. All mount and
     // peer writers see the same budget, including uncommitted pages of this batch.
     // Keep the last 10% for copy-on-write, the free list and index maintenance.
@@ -666,8 +671,7 @@ impl WriterThread {
             used += (stat.branch_pages + stat.leaf_pages + stat.overflow_pages)
                 * stat.page_size as usize;
         }
-        let size = self.env.info().map_size;
-        Ok(used >= size - size / 10)
+        Ok(used >= self.live_page_limit())
     }
 
     fn do_add_chunks_batch(&self, batch: &ChunkBatch) -> anyhow::Result<()> {
@@ -725,6 +729,7 @@ impl WriterThread {
             Ok(())
         };
         let mut attempts = 0;
+        let mut retried_empty = false;
         loop {
             check_deadline()?;
             #[cfg(test)]
@@ -733,69 +738,94 @@ impl WriterThread {
             }
             let wtxn = slow_write_txn(&self.env, "WriterThread::add_chunks")?;
             check_deadline()?;
-            let result = self.write_batch(wtxn, batch);
-            match result {
+            let map_full = match self.write_batch(wtxn, batch) {
                 Ok(true) => break,
-                Ok(false) | Err(heed::Error::Mdb(MdbError::MapFull))
-                    if deadline.is_none() && attempts < MAX_RECLAIM_ATTEMPTS =>
-                {
-                    // Only explicit writes may evict synchronously. The failed
-                    // transaction has already been dropped before acquiring another.
-                    attempts += 1;
-                    if self.gc_lru_direct(GC_BATCH)? == 0 {
-                        return Err(heed::Error::Mdb(MdbError::MapFull).into());
-                    }
-                }
-                Ok(false) | Err(heed::Error::Mdb(MdbError::MapFull)) if deadline.is_some() => {
-                    // Estimate all distinct payloads on an empty map.
-                    // Eviction can remove keys this batch already hits.
-                    let stat = {
-                        let txn = self.env.read_txn()?;
-                        self.data_db.stat(&txn)?
-                    };
-                    let size = self.env.info().map_size;
-                    let page = stat.page_size as usize;
-                    // Reserve a leaf per tree. LMDB stores a 16-byte header
-                    // on the first overflow page of each large value.
-                    const OVERFLOW_HEADER: usize = 16;
-                    let budget = (size - size / 10).saturating_sub(3 * page);
-                    let footprint =
-                        |data: &[u8]| (data.len() + OVERFLOW_HEADER).next_multiple_of(page);
-                    let oversized = |item: &(CheckSum, Arc<Vec<u8>>)| footprint(&item.1) >= budget;
-                    if batch.iter().any(oversized) {
-                        // Cache the runs on both sides of an impossible value.
-                        // Keep the original failure so the worker still backs off.
-                        for part in batch.split(oversized).filter(|part| !part.is_empty()) {
-                            self.do_add_chunks_sub_batch(part, deadline)?;
-                        }
-                    } else {
-                        let mut seen = HashSet::new();
-                        let bytes = batch
-                            .iter()
-                            .filter(|(cs, _)| seen.insert(CheckSumOnDisk::from(*cs)))
-                            .map(|(_, data)| footprint(data))
-                            .sum::<usize>();
-                        if batch.len() > 1 && (bytes >= budget || stat.entries == 0) {
-                            let (first, rest) = batch.split_at(batch.len() / 2);
-                            self.do_add_chunks_sub_batch(first, deadline)?;
-                            return self.do_add_chunks_sub_batch(rest, deadline);
-                        }
-                        if stat.entries > 0 {
-                            maintenance::request_trim(&self.env)?;
-                        }
-                    }
-                    if let Err(e) = result {
-                        return Err(e.into());
-                    }
-                    return Err(io::Error::new(
-                        ErrorKind::WouldBlock,
-                        "ChunkDB GC headroom reserved",
-                    )
-                    .into());
-                }
-                Ok(false) => return Err(heed::Error::Mdb(MdbError::MapFull).into()),
+                Ok(false) => false,
+                Err(heed::Error::Mdb(MdbError::MapFull)) => true,
                 Err(e) => return Err(e.into()),
+            };
+            // The failed transaction has released the writer. Only count
+            // distinct overflow payloads and one leaf per tree. Small values
+            // can share a leaf, and eviction can remove existing hits.
+            let stat = {
+                let txn = self.env.read_txn()?;
+                self.data_db.stat(&txn)?
+            };
+            let page = stat.page_size as usize;
+            let budget = self.live_page_limit().saturating_sub(3 * page);
+            let footprint = |data: &[u8]| {
+                if data.len() <= page / 2 {
+                    return 0;
+                }
+                // The first overflow page includes LMDB's 16-byte header.
+                (data.len() + 16).next_multiple_of(page)
+            };
+            let mut seen = HashSet::new();
+            let bytes = batch
+                .iter()
+                .filter(|(cs, _)| seen.insert(CheckSumOnDisk::from(*cs)))
+                .map(|(_, data)| footprint(data))
+                .sum::<usize>();
+            let failure = if map_full || deadline.is_none() {
+                anyhow::Error::new(heed::Error::Mdb(MdbError::MapFull))
+            } else {
+                io::Error::new(ErrorKind::WouldBlock, "ChunkDB GC headroom reserved").into()
+            };
+            let oversized = |item: &(CheckSum, Arc<Vec<u8>>)| footprint(&item.1) >= budget;
+            if deadline.is_some() && batch.iter().any(oversized) {
+                // Cache the runs on both sides of an impossible value.
+                for part in batch.split(oversized).filter(|part| !part.is_empty()) {
+                    self.do_add_chunks_sub_batch(part, deadline)?;
+                }
+                return Err(failure);
             }
+            if deadline.is_some() && batch.len() > 1 && (bytes >= budget || stat.entries == 0) {
+                let (first, rest) = batch.split_at(batch.len() / 2);
+                self.do_add_chunks_sub_batch(first, deadline)?;
+                return self.do_add_chunks_sub_batch(rest, deadline);
+            }
+            if bytes >= budget {
+                return Err(failure);
+            }
+            if stat.entries == 0 {
+                if !map_full {
+                    return Err(failure);
+                }
+                // The last GC commit can still pin a page between two free
+                // extents. Advance once and retry the actual allocation before
+                // spending more pages on metadata. An empty trim cannot help.
+                let diagnostic = || {
+                    format!(
+                        "MDB_MAP_FULL in empty ChunkDB ({} payload bytes, {} byte map). \
+                         Check for readers pinning pages and retry. If contiguous space \
+                         remains unavailable, drain all users before replacing the cache.",
+                        batch.iter().map(|(_, data)| data.len()).sum::<usize>(),
+                        self.env.info().map_size,
+                    )
+                };
+                if retried_empty {
+                    return Err(failure.context(diagnostic()));
+                }
+                check_deadline()?;
+                match maintenance::finish_reclaim(&self.env) {
+                    Ok(()) => {}
+                    Err(heed::Error::Mdb(MdbError::MapFull)) => {
+                        return Err(failure.context(diagnostic()))
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                retried_empty = true;
+                continue;
+            }
+            if deadline.is_some() {
+                maintenance::request_trim(&self.env)?;
+                return Err(failure);
+            }
+            // Only explicit writes may evict synchronously.
+            if attempts >= MAX_RECLAIM_ATTEMPTS || self.gc_lru_direct(GC_BATCH)? == 0 {
+                return Err(failure);
+            }
+            attempts += 1;
         }
 
         // A later sub-batch may fail. Publish each committed sub-batch immediately.

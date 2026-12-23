@@ -752,23 +752,88 @@ fn batch_map_full_skips_gc_and_preserves_committed_chunks() {
 }
 
 #[test]
-fn explicit_batch_write_runs_gc_on_map_full() {
-    let temp = TempDir::new().unwrap();
-    let db = ChunkDB::new_with_size_and_index_ctl(temp.path(), Some(8 << 20), None).unwrap();
-    let cached = b"cached";
-    let cached_cs = CheckSum::from_data(cached, CheckSumMethod::Blake3);
-    db.add_chunk(&cached_cs, cached.to_vec()).unwrap();
-    assert!(wait_for_access_time(&db, &CheckSumOnDisk::from(cached_cs)).is_some());
+fn explicit_writes_only_evict_for_admissible_chunks() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let ctl = Arc::new(RecordingChunkIndex::default());
+    let db = ChunkDB::new_with_size_and_index_ctl(dir.path(), Some(4352 << 10), Some(ctl.clone()))?;
+    let original: Vec<_> = (0..3).map(|i| kib_chunk(i, 32)).collect();
+    db.add_chunks(original.clone())?;
+    let registered = ctl.registered();
+    assert_eq!(registered.len(), 3);
+    for kib in [4096, 8192] {
+        let (cs, data) = kib_chunk(44, kib);
+        assert!(map_full(&db.add_chunk(&cs, data).unwrap_err()));
+        assert!(!db.has_chunk(&cs)?);
+        for (key, bytes) in &original {
+            assert!(db.get_chunk(key)?.as_ref() == Some(bytes));
+        }
+        assert_eq!(ctl.registered(), registered);
+        assert!(ctl.unregistered().is_empty());
+    }
+    let impossible = vec![kib_chunk(3, 2048), kib_chunk(4, 2048)];
+    assert!(map_full(&db.add_chunks(impossible).unwrap_err()));
+    assert!(ctl.unregistered().is_empty());
+    // Two copies of the same checksum need only one allocation.
+    let (cs, data) = kib_chunk(45, 3840);
+    db.add_chunks(vec![(cs, data.clone()), (cs, data)])?;
+    assert!(db.has_chunk(&cs)? && !ctl.unregistered().is_empty());
+    assert!(ctl.registered().contains(&cs));
+    Ok(())
+}
 
-    let oversized = vec![42; 9 << 20];
-    let oversized_cs = CheckSum::from_data(&oversized, CheckSumMethod::Blake3);
-    let err = db.add_chunks(vec![(oversized_cs, oversized)]).unwrap_err();
-    assert!(matches!(
-        err.downcast_ref::<heed::Error>(),
-        Some(heed::Error::Mdb(MdbError::MapFull))
-    ));
-    assert!(!db.has_chunk(&cached_cs).unwrap());
-    assert!(!db.has_chunk(&oversized_cs).unwrap());
+#[test]
+fn mixed_size_backfill_recovers_after_gc_empties_the_map() -> anyhow::Result<()> {
+    check_mixed_size_backfill(false)?;
+    check_mixed_size_backfill(true)
+}
+
+fn check_mixed_size_backfill(pinned: bool) -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let size = Some(1536 << 10);
+    let gc = GcWorker::new_with_local_client(dir.path(), size, None)?;
+    let db = &gc.chunk_db;
+    // On 4 KiB pages a page retired by GC separates the two extents.
+    let txn = db.env.read_txn()?;
+    if db.data_db.stat(&txn)?.page_size != 4096 {
+        return Ok(());
+    }
+    drop(txn);
+    let put = |db: &ChunkDB, (cs, data)| {
+        db.add_cache_chunks(
+            vec![(cs, Arc::new(data))],
+            vec![],
+            Instant::now() + Duration::from_secs(5),
+        )
+    };
+    let mut small = [kib_chunk(0, 512), kib_chunk(1, 512)];
+    // Evict the first allocation first, even when both timestamps match.
+    small.sort_by_key(|v| v.0);
+    for chunk in small {
+        put(db, chunk)?;
+    }
+    let reader = pinned.then(|| db.env.read_txn()).transpose()?;
+    let large = kib_chunk(2, 1024);
+    for remaining in [1, 0] {
+        assert!(map_full(&put(db, large.clone()).unwrap_err()));
+        assert!(db.trim_pending()?);
+        gc.run(false)?;
+        assert_eq!(db.list_all_chunks()?.len(), remaining);
+        assert!(!db.trim_pending()?);
+    }
+    if pinned {
+        let before = db.env.info().last_txn_id;
+        let err = put(db, large).unwrap_err();
+        assert!(map_full(&err) && err.to_string().contains("drain"));
+        assert_eq!(db.env.info().last_txn_id, before + 1);
+        assert!(!db.trim_pending()?);
+    } else {
+        drop(reader);
+        drop(gc);
+        let db = ChunkDB::new_with_size_and_index_ctl(dir.path(), size, None)?;
+        put(&db, large.clone())?;
+        assert!(db.get_chunk(&large.0)? == Some(large.1));
+    }
+    Ok(())
 }
 
 #[test]
