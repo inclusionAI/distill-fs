@@ -944,6 +944,21 @@ impl ChunkDB {
         Ok(self.data_db.get(&rtxn, &cs_on_disk)?.is_some())
     }
 
+    // Check a registration batch against one snapshot without touching the LRU.
+    pub(crate) fn remove_missing_chunks(
+        &self,
+        checksums: &mut Vec<CheckSum>,
+    ) -> anyhow::Result<Vec<CheckSum>> {
+        let txn = self.env.read_txn()?;
+        let mut missing = Vec::new();
+        for i in (0..checksums.len()).rev() {
+            if self.data_db.get(&txn, &checksums[i].into())?.is_none() {
+                missing.push(checksums.swap_remove(i));
+            }
+        }
+        Ok(missing)
+    }
+
     pub fn add_chunk(&self, cs: &CheckSum, data: Vec<u8>) -> anyhow::Result<()> {
         let data_len = data.len() as u64;
         let (tx, rx) = mpsc::sync_channel(1);

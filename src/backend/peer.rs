@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -1141,6 +1141,9 @@ pub trait PeerDiscovery: Send + Sync {
 
 #[async_trait]
 pub trait ChunkIndex: Send + Sync {
+    fn bind_chunk_db(&self, _db: &Arc<ChunkDB>) -> anyhow::Result<()> {
+        Ok(())
+    }
     async fn lookup_owners(&self, cs: &CheckSum) -> anyhow::Result<Vec<SocketAddr>>;
     async fn register(&self, cs: &CheckSum) -> anyhow::Result<()>;
     async fn register_batch(&self, checksums: &[CheckSum]) -> anyhow::Result<()>;
@@ -1301,6 +1304,8 @@ pub struct RedisChunkIndex {
     advertise_addr: SocketAddr,
     node_id: String,
     ttl_secs: u64,
+    // ChunkDB's writer can own this index through SyncChunkIndexControl.
+    local_db: OnceLock<Weak<ChunkDB>>,
     tracker: IndexTracker,
     register_script: redis::Script,
     metrics: ChunkIndexMetrics,
@@ -1332,6 +1337,7 @@ impl RedisChunkIndex {
             advertise_addr,
             node_id: node_id.to_string(),
             ttl_secs,
+            local_db: OnceLock::new(),
             tracker: IndexTracker::default(),
             register_script: redis::Script::new(REDIS_CHUNK_REGISTER_SCRIPT),
             metrics: ChunkIndexMetrics::new(&meter),
@@ -1427,8 +1433,26 @@ impl RedisChunkIndex {
     }
 
     async fn register_many(&self, checksums: &[CheckSum]) -> anyhow::Result<usize> {
+        let Some(local) = self.local_db.get() else {
+            return Ok(self.publish(checksums).await?.len());
+        };
+        let db = local.upgrade().context("local ChunkDB closed")?;
+        // Queued registrations and refresh snapshots can both outlive GC.
+        let mut live = checksums.to_vec();
+        let missing = db.remove_missing_chunks(&mut live)?;
+        self.unregister_many(&missing).await?;
+        let mut registered = self.publish(&live).await?;
+
+        // GC may have committed while Redis was processing the pipeline.
+        // Never hold an LMDB transaction across network I/O.
+        let evicted = db.remove_missing_chunks(&mut registered)?;
+        self.unregister_many(&evicted).await?;
+        Ok(registered.len())
+    }
+
+    async fn publish(&self, checksums: &[CheckSum]) -> anyhow::Result<Vec<CheckSum>> {
         if checksums.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let mode = if checksums.len() == 1 {
             "single"
@@ -1472,13 +1496,17 @@ impl RedisChunkIndex {
                     return Err(err.into());
                 }
             };
-            retained.extend(batch.iter().zip(results.into_iter()).filter_map(
-                |(checksum, result)| (result == 1).then_some(CheckSumOnDisk::from(*checksum)),
-            ));
+            retained.extend(
+                batch
+                    .iter()
+                    .zip(results.into_iter())
+                    .filter_map(|(checksum, result)| (result == 1).then_some(*checksum)),
+            );
         }
         let registered = retained.len();
         let dropped = checksums.len().saturating_sub(registered);
-        self.tracker.insert_many(retained);
+        self.tracker
+            .insert_many(retained.iter().copied().map(CheckSumOnDisk::from));
         if dropped > 0 {
             let tracker_size = self.tracker.len();
             if dropped * 4 >= checksums.len() {
@@ -1501,7 +1529,7 @@ impl RedisChunkIndex {
         }
         self.metrics
             .record_register_success(mode, registered as u64);
-        Ok(registered)
+        Ok(retained)
     }
 
     async fn unregister_many(&self, checksums: &[CheckSum]) -> anyhow::Result<()> {
@@ -1602,6 +1630,15 @@ impl RedisChunkIndex {
 
 #[async_trait]
 impl ChunkIndex for RedisChunkIndex {
+    fn bind_chunk_db(&self, db: &Arc<ChunkDB>) -> anyhow::Result<()> {
+        let local = self.local_db.get_or_init(|| Arc::downgrade(db));
+        anyhow::ensure!(
+            local.ptr_eq(&Arc::downgrade(db)),
+            "chunk index already bound to another database"
+        );
+        Ok(())
+    }
+
     async fn lookup_owners(&self, cs: &CheckSum) -> anyhow::Result<Vec<SocketAddr>> {
         self.resolve_owners(cs).await
     }
@@ -2676,6 +2713,12 @@ impl ChunkServer {
         tcp_listener.set_nonblocking(true)?;
         unix_listener.set_nonblocking(true)?;
 
+        if let Some(index) = peer_client
+            .as_ref()
+            .and_then(|client| client.chunk_index.as_ref())
+        {
+            index.bind_chunk_db(&chunk_db)?;
+        }
         let meter = global::meter("distill_fs.chunkserver");
         Ok(Self {
             runtime,

@@ -21,7 +21,7 @@ use crate::support::{
 use distill_fs::backend::chunkdb::{CheckSum, CheckSumMethod, ChunkDB};
 use distill_fs::backend::peer::{
     ChunkIndex, ChunkServer, LocalChunkClient, PeerClient, PeerDiscovery, PeerRuntime,
-    RedisChunkIndex, RedisDiscovery,
+    RedisChunkIndex, RedisDiscovery, StaticPeers,
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -598,4 +598,54 @@ fn redis_end_to_end_repair_restores_deleted_owner_and_prefetch_succeeds() {
     discovery_a.shutdown();
     handle_b.join().unwrap();
     handle_a.join().unwrap();
+}
+
+#[test]
+fn redis_registration_and_refresh_skip_evicted_chunks() {
+    let redis = RedisTestGuard::acquire();
+    let runtime = PeerRuntime::new().unwrap();
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(ChunkDB::new(dir.path()).unwrap());
+    let addr = "127.0.0.1:21202".parse().unwrap();
+    let index = Arc::new(RedisChunkIndex::new(redis.url(), addr, "gc", 30).unwrap());
+    let client = PeerClient::new(runtime.clone(), Arc::new(StaticPeers::new(vec![])))
+        .with_chunk_index(index.clone());
+    let _server = ChunkServer::new(
+        runtime.clone(),
+        db.clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        dir.path().join("server.sock"),
+        Some(Arc::new(client)),
+    )
+    .unwrap();
+
+    let evicted = checksum_for("evicted");
+    let live = checksum_for("live");
+    db.add_chunk(&evicted, b"evicted".to_vec()).unwrap();
+    wait_until(|| db.gc_lru(1).unwrap().removed == 1);
+    db.add_chunk(&live, b"live".to_vec()).unwrap();
+
+    // A delayed registration reaches the server after GC.
+    runtime.block_on(async {
+        index.register_batch(&[evicted, live]).await.unwrap();
+        assert!(index.lookup_owners(&evicted).await.unwrap().is_empty());
+        assert_eq!(index.lookup_owners(&live).await.unwrap(), vec![addr]);
+    });
+
+    // Lose the GC notification. Refresh must remove the owner and forget it.
+    wait_until(|| db.gc_lru(1).unwrap().removed == 1);
+    runtime.block_on(async {
+        assert_eq!(
+            index.refresh_registered(Duration::ZERO).await.unwrap(),
+            Some(0)
+        );
+        assert!(index.lookup_owners(&live).await.unwrap().is_empty());
+    });
+    db.add_chunk(&live, b"live".to_vec()).unwrap();
+    assert_eq!(
+        runtime
+            .block_on(index.refresh_registered(Duration::ZERO))
+            .unwrap(),
+        Some(0)
+    );
 }
