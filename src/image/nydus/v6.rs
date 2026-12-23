@@ -33,7 +33,6 @@ use tracing::info;
 
 pub(super) struct V6Reader {
     device: BlobDevice,
-    ranges: super::readahead::ReadAhead<{ 16 << 20 }>,
     shared_blobs: HashMap<u32, SharedBlob>,
     // Fields drop in order. Release the device before collecting its filecache.
     _cache: CacheLifetime,
@@ -236,7 +235,6 @@ impl V6Reader {
         );
         Ok(Self {
             device,
-            ranges: Default::default(),
             _cache: lifetime,
             shared_blobs,
         })
@@ -300,84 +298,65 @@ impl V6Reader {
             ));
         }
         let checksum = blob.checksum(desc)?;
-        image.read_logical_chunk(
-            checksum,
-            &desc.chunkinfo,
-            start..end as usize,
-            writer,
-            Some(&self.ranges),
-            || self.load_chunk(blob, desc),
-        )
-    }
-
-    // Use the Nydus range planner and codec without writing payloads to
-    // BlobDevice's filecache. Batch members share one compressed range.
-    fn load_chunk(&self, blob: &SharedBlob, desc: &BlobIoDesc) -> io::Result<Vec<u8>> {
-        let meta = blob
-            .cache
-            .get_blob_meta_info()?
-            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "missing RAFS chunk metadata"))?;
         let chunk = &desc.chunkinfo;
-        let start = chunk.compressed_offset();
-        let id = chunk.id();
-        let (size, decoded, compressed) = if chunk.is_batch() {
+        // Every member depends on the entire compressed batch, including
+        // members with zero compressed size and batches crossing a block.
+        let (size, decoded, compressed, offset) = if chunk.is_batch() {
+            let meta = blob.cache.get_blob_meta_info()?.ok_or_else(|| {
+                io::Error::new(ErrorKind::InvalidData, "missing RAFS chunk metadata")
+            })?;
+            let id = chunk.id();
             let batch = meta.get_batch_context(meta.get_batch_index(id)?)?;
             let size = batch.compressed_size();
             let decoded = batch.uncompressed_batch_size();
-            (size, decoded, size != decoded)
+            let offset = meta.get_uncompressed_offset_in_batch_buf(id)? as usize;
+            (size, decoded, size != decoded, offset)
         } else {
-            (
-                chunk.compressed_size(),
-                chunk.uncompressed_size(),
-                chunk.is_compressed(),
-            )
+            (chunk.compressed_size(), whole, chunk.is_compressed(), 0)
         };
-        if size == 0 || u64::from(decoded) > RAFS_MAX_CHUNK_SIZE || (!compressed && size != decoded)
+        if size == 0
+            || u64::from(decoded) > RAFS_MAX_CHUNK_SIZE
+            || (!compressed && size != decoded)
+            || offset + whole as usize > decoded as usize
         {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "invalid RAFS chunk size",
             ));
         }
-        let end = start + u64::from(size);
-        let raw = self.ranges.read(
-            desc.blob.blob_index(),
-            start..end,
+        let pos = chunk.compressed_offset();
+        let physical = pos..pos + u64::from(size);
+        image.read_logical_chunk(
+            checksum,
+            chunk,
+            start..end as usize,
+            writer,
+            physical.clone(),
             || {
-                let chunks =
-                    meta.add_more_chunks(&[meta.get_chunk_info(id as usize)], 512 << 10)?;
-                let last = chunks
-                    .last()
-                    .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "empty RAFS range"))?;
-                let last =
-                    last.compressed_offset() + u64::from(meta.get_compressed_size(last.id())?);
-                Ok(start..end.max(last))
-            },
-            |offset, buf| {
-                let n = blob
-                    .cache
-                    .reader()
-                    .read_all(buf, offset)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                if n != buf.len() {
-                    return Err(io::Error::new(
-                        ErrorKind::UnexpectedEof,
-                        "short RAFS v6 range",
-                    ));
+                let raw = image.ranges.read(
+                    desc.blob.blob_index(),
+                    desc.blob.compressed_size(),
+                    physical,
+                    |offset, buf| {
+                        let n = blob
+                            .cache
+                            .reader()
+                            .read_all(buf, offset)
+                            .map_err(|e| io::Error::other(e.to_string()))?;
+                        if n != buf.len() {
+                            return Err(io::ErrorKind::UnexpectedEof.into());
+                        }
+                        Ok(())
+                    },
+                )?;
+                let mut data = vec![0; decoded as usize];
+                blob.cache
+                    .decompress_chunk_data(&raw, &mut data, compressed)?;
+                if chunk.is_batch() {
+                    return Ok(data[offset..offset + whole as usize].to_vec());
                 }
-                Ok(())
+                Ok(data)
             },
-        )?;
-        let mut data = vec![0; decoded as usize];
-        blob.cache
-            .decompress_chunk_data(&raw, &mut data, compressed)?;
-        if chunk.is_batch() {
-            let off = meta.get_uncompressed_offset_in_batch_buf(id)? as usize;
-            return data
-                .get(off..off + chunk.uncompressed_size() as usize)
-                .map(|v| v.to_vec())
-                .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid batch range"));
-        }
-        Ok(data)
+        )
     }
 }

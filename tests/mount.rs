@@ -1152,6 +1152,61 @@ fn v6_rejects_tarfs_at_mount() {
 
 #[test]
 #[ignore = "requires nydus-image v2.4.0"]
+fn rafs_shared_reads_reuse_only_the_aligned_block() {
+    use std::os::unix::fs::FileExt;
+
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let chunk = 1 << 20;
+    let data: Vec<u8> = (1..=5)
+        .flat_map(|n| std::iter::repeat_n(n, chunk))
+        .collect();
+    for version in ["5", "6"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut options = vec![
+            "--fs-version",
+            version,
+            "--compressor",
+            "none",
+            "--digester",
+            "sha256",
+            "--chunk-size",
+            "0x100000",
+        ];
+        if version == "6" {
+            options.extend(["--features", "blob-toc"]);
+        }
+        let (boot, cfg) = build_nydus_fixture(&tool, &root, &data, &options);
+        let blob = boot.parent().unwrap().join(&fixture_blobs(&root)[0]);
+        assert!(fs::read(&blob).unwrap().starts_with(&data));
+        let chunks = tempfile::tempdir_in(&root).unwrap();
+        let index = tempfile::tempdir_in(&root).unwrap();
+        let db = Arc::new(ChunkDB::new(chunks.path()).unwrap());
+        let index = Arc::new(IndexDB::open(index.path()).unwrap());
+        let image = NydusImage::new(&boot, &cfg, "", Some((db.clone(), index)), None)
+            .unwrap()
+            .with_origin_verification(true);
+        let read = |n: usize| read_range(&image, (n * chunk) as u64, 1, usize::MAX);
+        assert_eq!(read(2).unwrap(), [3]);
+
+        // Only the first 4 MiB should have been fetched. Damage the origin
+        // on both sides of that boundary after the initial interior read.
+        let file = fs::OpenOptions::new().write(true).open(blob).unwrap();
+        for n in [0, 3, 4] {
+            file.write_all_at(&[0], (n * chunk) as u64).unwrap();
+        }
+        assert_eq!(read(0).unwrap(), [1]);
+        assert_eq!(read(3).unwrap(), [4]);
+        assert_eq!(read(4).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        drop(image);
+        for (i, bytes) in data.chunks(chunk).enumerate() {
+            let key = CheckSum::from_data(bytes, CheckSumMethod::Sha256);
+            assert_eq!(db.has_chunk(&key).unwrap(), matches!(i, 0 | 2 | 3));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
 fn verified_read_recovers_after_origin_repair() {
     let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
     for (version, offset) in [("5", 0), ("6", 0), ("6", 128 << 10)] {
