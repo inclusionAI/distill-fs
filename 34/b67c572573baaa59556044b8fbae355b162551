@@ -1,0 +1,28 @@
+src/backend/chunkdb.rs
+  s_08b92c9d155549::t_5c64685aee5ca8 685-712,734,736,762-764
+  s_08b92c9d155549::t_f11e465a5800da 58-60,680-684,765-769,771-777,887,889-896,898-902,907-909,911,1097-1106,1393-1401,1406-1408,1421,1431,1438,1483-1489,1547,1549,1552-1561,1580-1600
+src/backend/chunkdb/tests.rs
+  s_08b92c9d155549::t_5c64685aee5ca8 1144
+  s_08b92c9d155549::t_d7afe0419428da 718-724,749,1120-1143,1145-1175
+src/backend/chunkdb/maintenance.rs
+  s_08b92c9d155549::t_f119d30f06348b 63-80,82-97,102,110,115,120-123,142-148,163-184,198-227,229-232,234-235,238,240,243,252-276
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "34b67c572573baaa59556044b8fbae355b162551",
+  "prompts": {},
+  "sessions": {
+    "s_08b92c9d155549": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29723-9bdb-7450-aff4-136176fc870d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_5c64685aee5ca8": 25
+  }
+}
