@@ -168,31 +168,56 @@ impl Drop for MountGuard {
 #[ignore = "requires Linux FUSE mount privileges"]
 fn raw_mount_reads_file() {
     init_tracing();
+    raw_mount_check(0).unwrap();
+    raw_mount_check(13).unwrap(); // Third write forces synchronous eviction.
+    raw_mount_check(14).unwrap(); // All three writes fit until explicit GC.
+}
+
+fn raw_mount_check(mib: usize) -> anyhow::Result<()> {
+    use distill_fs::backend::{chunkdb::GcWorker, CHUNK_SIZE};
     let temp = tempfile::TempDir::new().unwrap();
     let image = temp.path().join("source.raw");
     let mountpoint = temp.path().join("mnt");
-    let expected = b"distill-fs raw mount\n";
-    fs::write(&image, expected).unwrap();
-    fs::create_dir(&mountpoint).unwrap();
-
-    let mut mount = MountGuard::spawn(
-        &[
-            "mount",
-            "--src",
-            "local",
-            "--name",
-            "rootfs.raw",
-            "--cache-file",
-            image.to_str().unwrap(),
-            "--mountpoint",
-            mountpoint.to_str().unwrap(),
-        ],
-        &mountpoint,
-    );
-    mount.wait_for_file(&mountpoint.join("rootfs.raw"), expected);
+    let (db, meta) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let expected = b"ABC".map(|v| vec![v; CHUNK_SIZE]).concat();
+    fs::write(&image, &expected)?;
+    fs::create_dir(&mountpoint)?;
+    let size = format!("{mib}MiB");
+    let mut args = vec!["mount", "--src=local", "--name=rootfs.raw"];
+    args.extend(["--cache-file", image.to_str().unwrap()]);
+    args.extend(["--mountpoint", mountpoint.to_str().unwrap()]);
+    if mib != 0 {
+        args.extend(["--chunk-db-size", &size]);
+        args.extend(["--chunk-db-dir", db.path().to_str().unwrap()]);
+        args.extend(["--image-meta-dir", meta.path().to_str().unwrap()]);
+    }
+    let path = mountpoint.join("rootfs.raw");
+    let mut mount = MountGuard::spawn(&args, &mountpoint);
+    mount.wait_for_file(&path, &expected);
+    if mib != 0 {
+        let capacity = Some(mib << 20);
+        let chunks = ChunkDB::new_with_size_and_index_ctl(db.path(), capacity, None)?;
+        let last = CheckSum::from_data(&expected[2 * CHUNK_SIZE..], CheckSumMethod::Blake3);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !chunks.has_chunk(&last)? {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(mount.unmount() && mount.wait_for_exit().success());
+        let count = chunks.next_chunk_batch(None, 3)?.len();
+        assert_eq!(count, if mib == 13 { 1 } else { 3 });
+        drop(chunks);
+        if mib == 14 {
+            GcWorker::new_with_local_client(db.path(), capacity, None)?.run(false)?;
+        }
+        assert!(fs::read(&image)? == expected);
+        mount = MountGuard::spawn(&args, &mountpoint);
+        mount.wait_for_file(&path, &expected);
+    }
     assert!(mount.unmount(), "external unmount failed");
     fs::remove_dir(&mountpoint).unwrap();
     assert!(mount.wait_for_exit().success());
+    Ok(())
 }
 
 fn build_nydus_fixture(

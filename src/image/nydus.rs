@@ -137,6 +137,12 @@ impl ChunkStoreWorker {
                 .map(|req| ((req.checksum, req.data), req.permit))
                 .unzip();
             if let Err(e) = self.chunk_db.add_cache_chunks(chunks, permits, deadline) {
+                if e.downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == ErrorKind::WouldBlock)
+                {
+                    retry_after = Some(Instant::now() + MAP_FULL_RETRY_DELAY);
+                    continue;
+                }
                 if matches!(
                     e.downcast_ref::<heed::Error>(),
                     Some(heed::Error::Mdb(heed::MdbError::MapFull))
@@ -926,6 +932,43 @@ impl Drop for NydusImage {
 mod tests {
     use super::*;
 
+    fn request(budget: &CacheWriteBudget, data: Vec<u8>) -> ChunkStoreRequest {
+        ChunkStoreRequest {
+            checksum: CheckSum::from_data(&data, CheckSumMethod::Blake3),
+            permit: budget.try_reserve(data.capacity()).unwrap(),
+            deadline: Instant::now() + Duration::from_secs(30),
+            data: Arc::new(data),
+        }
+    }
+
+    #[test]
+    fn oversized_backfill_admits_a_prefix() -> anyhow::Result<()> {
+        use crate::backend::chunkdb::GcWorker;
+        let dir = tempfile::tempdir()?;
+        let size = Some(8 << 20);
+        let budget = CacheWriteBudget::new(dir.path(), CACHE_WRITE_SLOTS, CACHE_WRITE_SLOT_BYTES)?;
+        let open = || ChunkDB::new_with_size_and_index_ctl(dir.path(), size, None);
+        let chunk = |n| request(&budget, vec![n; 1 << 20]);
+        let warm = (0..3)
+            .map(chunk)
+            .map(|req| (req.checksum, Arc::unwrap_or_clone(req.data)));
+        open()?.add_chunks(warm.collect())?;
+        for _ in 0..4 {
+            let db = Arc::new(open()?);
+            let (tx, rx) = mpsc::sync_channel(CHUNK_STORE_BATCH_SIZE);
+            for n in 3..11 {
+                tx.send(chunk(n)).unwrap();
+            }
+            drop(tx);
+            ChunkStoreWorker::new(db.clone(), rx).run();
+            assert!(db.has_chunk(&chunk(3).checksum)?);
+            drop(db);
+            GcWorker::new_with_local_client(dir.path(), size, None)?.run(false)?;
+            assert!(!open()?.list_all_chunks()?.is_empty());
+        }
+        Ok(())
+    }
+
     #[test]
     fn map_full_pauses_later_backfill_batches() {
         let dir = tempfile::tempdir().unwrap();
@@ -935,17 +978,10 @@ mod tests {
         let slot_bytes = 16 << 20;
         let budget = CacheWriteBudget::new(dir.path(), 1, slot_bytes).unwrap();
         let (tx, rx) = mpsc::sync_channel(CHUNK_STORE_BATCH_SIZE + 1);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let enqueue = |data: Vec<u8>| {
-            let checksum = CheckSum::from_data(&data, CheckSumMethod::Blake3);
-            let permit = budget.try_reserve(data.capacity()).unwrap();
-            tx.send(ChunkStoreRequest {
-                checksum,
-                data: Arc::new(data),
-                deadline,
-                permit,
-            })
-            .unwrap();
+        let enqueue = |data| {
+            let req = request(&budget, data);
+            let checksum = req.checksum;
+            tx.send(req).unwrap();
             checksum
         };
 
