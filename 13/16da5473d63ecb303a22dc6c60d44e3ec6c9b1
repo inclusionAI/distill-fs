@@ -1,0 +1,46 @@
+src/backend/chunkdb/tests.rs
+  s_b6ca0d5a691d8e::t_da3eea1163f142 767-771,801-805
+  s_b6ca0d5a691d8e::t_81a8cdf972e4e1 694-698,703-704,736
+  s_b6ca0d5a691d8e::t_0f53e2dbbc7af8 699-702,705-735,737-747,759-762,765-766,791,794-795,797-800
+src/backend/chunkdb.rs
+  s_b6ca0d5a691d8e::t_81a8cdf972e4e1 1405,1408
+  s_b6ca0d5a691d8e::t_7bab2fd6076a6c 63-64,680,682-688,690,695-706
+  s_b6ca0d5a691d8e::t_f142193ec9fe37 785,1411
+  s_3164da288756cb::t_ef5dc1f6819b17 707-708
+README.md
+  s_b6ca0d5a691d8e::t_7bab2fd6076a6c 439-443
+src/image/nydus.rs
+  s_b6ca0d5a691d8e::t_7bab2fd6076a6c 27
+  s_b6ca0d5a691d8e::t_ece2f650f2d6aa 26
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "1316da5473d63ecb303a22dc6c60d44e3ec6c9b1",
+  "prompts": {},
+  "sessions": {
+    "s_3164da288756cb": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a283dc-ee96-7aa0-b830-15913ae13019",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Henry Huang <henry.hj@antgroup.com>"
+    },
+    "s_b6ca0d5a691d8e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a13d-76ac-7a60-ba74-aec0978ea717",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Henry Huang <henry.hj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_0f53e2dbbc7af8": 23,
+    "t_7bab2fd6076a6c": 23,
+    "t_81a8cdf972e4e1": 23,
+    "t_da3eea1163f142": 23,
+    "t_f142193ec9fe37": 23
+  }
+}
