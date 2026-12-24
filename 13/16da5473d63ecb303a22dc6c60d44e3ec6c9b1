@@ -2,11 +2,14 @@ src/backend/chunkdb/tests.rs
   s_b6ca0d5a691d8e::t_da3eea1163f142 767-771,801-805
   s_b6ca0d5a691d8e::t_81a8cdf972e4e1 694-698,703-704,736
   s_b6ca0d5a691d8e::t_0f53e2dbbc7af8 699-702,705-735,737-747,759-762,765-766,791,794-795,797-800
+  s_b6ca0d5a691d8e::t_f3f96346193f2c 748,763-764,772-790,796
+  s_b6ca0d5a691d8e::t_76a7ae091188b3 749,793,806-808,1169
 src/backend/chunkdb.rs
   s_b6ca0d5a691d8e::t_81a8cdf972e4e1 1405,1408
   s_b6ca0d5a691d8e::t_7bab2fd6076a6c 63-64,680,682-688,690,695-706
   s_b6ca0d5a691d8e::t_f142193ec9fe37 785,1411
   s_3164da288756cb::t_ef5dc1f6819b17 707-708
+  s_b6ca0d5a691d8e::t_76a7ae091188b3 681,689,692-694,746,804,806-809,813-814
 README.md
   s_b6ca0d5a691d8e::t_7bab2fd6076a6c 439-443
 src/image/nydus.rs
@@ -38,9 +41,11 @@ src/image/nydus.rs
   },
   "trace_turns": {
     "t_0f53e2dbbc7af8": 23,
+    "t_76a7ae091188b3": 31,
     "t_7bab2fd6076a6c": 23,
     "t_81a8cdf972e4e1": 23,
     "t_da3eea1163f142": 23,
-    "t_f142193ec9fe37": 23
+    "t_f142193ec9fe37": 23,
+    "t_f3f96346193f2c": 31
   }
 }
