@@ -1,0 +1,22 @@
+Cargo.toml
+  s_469f9bd61fce41::t_0df26b44bb93d9 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "88b30dc994e2333c16d71e8dee1af7a3f79751bf",
+  "prompts": {},
+  "sessions": {
+    "s_469f9bd61fce41": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2abc6-3960-7232-af35-803ce8baa77a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_0df26b44bb93d9": 10
+  }
+}
