@@ -1,0 +1,61 @@
+src/image/nydus/v6.rs
+  s_b6ca0d5a691d8e::t_52212e5dab3704 318,328-331,335-336
+  s_b6ca0d5a691d8e::t_703928ae9bcfdb 320
+  s_b6ca0d5a691d8e::t_c0695a269db168 332-334
+src/backend/chunkdb/tests.rs
+  s_b6ca0d5a691d8e::t_8890842bf89d64 1162-1165,1174-1176,1178-1186,1194,1197-1199,1201-1205,1210-1213
+  s_b6ca0d5a691d8e::t_4f1d681bb06811 1166-1167,1172-1173,1177,1195-1196,1200
+  s_b6ca0d5a691d8e::t_079d58ed4042e8 1168-1171
+  s_b6ca0d5a691d8e::t_8c0ba9cae30217 1187-1193,1206-1209
+  s_f4cd577e633c49::t_7de3f8e4f154a8 1161
+src/image/nydus/readahead.rs
+  s_b6ca0d5a691d8e::t_c9554b55718892 213-218
+  s_b6ca0d5a691d8e::t_0c7e82b2c47dab 37-42,75-77,82-84,104-110,112-113
+  s_b6ca0d5a691d8e::t_90bd2e76ec0cf7 175-178,186-189,197-212,219-220
+  s_b6ca0d5a691d8e::t_8c0ba9cae30217 179-185,190-196
+src/backend/chunkdb.rs
+  s_b6ca0d5a691d8e::t_6015085412118a 811-818
+tests/mount.rs
+  s_b6ca0d5a691d8e::t_8c0ba9cae30217 849-856,869-876,888-897,925-927
+  s_b6ca0d5a691d8e::t_c3e0ae990dab2a 866,868,878,905-906
+  s_b6ca0d5a691d8e::t_ff48f0737551a8 830-848,857-865,867,877,879-887,898-904,907-924,928-929
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "57b767ddae11c60b8062a7235cfdca38fabd8a77",
+  "prompts": {},
+  "sessions": {
+    "s_b6ca0d5a691d8e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a13d-76ac-7a60-ba74-aec0978ea717",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Henry Huang <henry.hj@antgroup.com>"
+    },
+    "s_f4cd577e633c49": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ab2f-40de-7bc2-a90f-41f7af5d7012",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Henry Huang <henry.hj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_079d58ed4042e8": 33,
+    "t_0c7e82b2c47dab": 33,
+    "t_4f1d681bb06811": 33,
+    "t_52212e5dab3704": 33,
+    "t_6015085412118a": 33,
+    "t_703928ae9bcfdb": 33,
+    "t_8890842bf89d64": 33,
+    "t_8c0ba9cae30217": 33,
+    "t_90bd2e76ec0cf7": 33,
+    "t_c0695a269db168": 33,
+    "t_c3e0ae990dab2a": 33,
+    "t_c9554b55718892": 33,
+    "t_ff48f0737551a8": 33
+  }
+}
