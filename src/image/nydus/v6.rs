@@ -297,7 +297,6 @@ impl V6Reader {
                 "invalid RAFS v6 logical chunk range",
             ));
         }
-        let checksum = blob.checksum(desc)?;
         let chunk = &desc.chunkinfo;
         // Every member depends on the entire compressed batch, including
         // members with zero compressed size and batches crossing a block.
@@ -316,8 +315,9 @@ impl V6Reader {
         };
         if size == 0
             || u64::from(decoded) > RAFS_MAX_CHUNK_SIZE
+            || (chunk.is_batch() && size > decoded)
             || (!compressed && size != decoded)
-            || offset + whole as usize > decoded as usize
+            || offset as u64 + u64::from(whole) > u64::from(decoded)
         {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
@@ -325,7 +325,15 @@ impl V6Reader {
             ));
         }
         let pos = chunk.compressed_offset();
-        let physical = pos..pos + u64::from(size);
+        // Only the aligned GET may extend into the trailing metadata and ToC.
+        let payload_end = pos
+            .checked_add(u64::from(size))
+            .filter(|&end| end <= desc.blob.compressed_data_size())
+            .ok_or_else(|| {
+                io::Error::new(ErrorKind::InvalidData, "invalid RAFS v6 payload range")
+            })?;
+        let physical = pos..payload_end;
+        let checksum = blob.checksum(desc)?;
         image.read_logical_chunk(
             checksum,
             chunk,

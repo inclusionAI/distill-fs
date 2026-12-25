@@ -1159,6 +1159,59 @@ fn recently_indexed_hit_does_not_wait_for_the_writer_on_shutdown() {
 }
 
 #[test]
+fn large_backfill_makes_progress_below_the_gc_low_watermark() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let gc = GcWorker::new_with_local_client(dir.path(), Some(8 << 20), None)?;
+    let db = &gc.chunk_db;
+    // On larger pages leave space for LMDB's overflow header so the
+    // initial 80 chunks still fit below the low watermark.
+    let page = {
+        let txn = db.env.read_txn()?;
+        db.data_db.stat(&txn)?.page_size
+    };
+    let kib = if page > 4096 { 63 } else { 64 };
+    db.add_chunks((0..80).map(|i| kib_chunk(i, kib)).collect())?;
+    assert!(gc.usage_ratio()? < GC_LOW_WATERMARK);
+    let chunks: Vec<_> = (80..144)
+        .map(|i| {
+            let (cs, data) = kib_chunk(i, kib);
+            (cs, Arc::new(data))
+        })
+        .collect();
+    let mut passes = 0;
+    while let Err(err) = db.add_cache_chunks(
+        chunks.clone(),
+        vec![],
+        Instant::now() + Duration::from_secs(10),
+    ) {
+        assert!(
+            map_full(&err)
+                || err
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == ErrorKind::WouldBlock),
+            "{err:?}"
+        );
+        assert!(db.trim_pending()?);
+        assert!(db.has_chunk(&chunks[0].0)?, "no prefix committed");
+        assert!(passes < 2, "backfill stalled after {passes} GC passes");
+        gc.run(false)?;
+        passes += 1;
+    }
+    assert!(passes > 0, "fixture did not trigger capacity pressure");
+    let txn = db.env.read_txn()?;
+    for (cs, bytes) in chunks {
+        let key = CheckSumOnDisk::from(cs);
+        assert_eq!(db.data_db.get(&txn, &key)?, Some(bytes.as_slice()));
+        let time = db.access_db.get(&txn, &key)?.unwrap();
+        assert!(db
+            .access_index
+            .get(&txn, &AccessKey::new(time.secs, key))?
+            .is_some());
+    }
+    Ok(())
+}
+
+#[test]
 fn gc_resumes_and_accepts_the_same_size_without_a_small_write() -> anyhow::Result<()> {
     // The final case rejects a batch below the low watermark, then
     // interrupts GC between claiming the forced request and evicting.

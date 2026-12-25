@@ -34,10 +34,12 @@ impl ReadAhead {
     pub fn invalidate(&self, blob: u32, range: Range<u64>) {
         let blocks = range.start / BLOCK..range.end.div_ceil(BLOCK);
         // A concurrent reader may already be retrying a failed GET.
-        self.0
-            .lock()
-            .unwrap()
-            .retain(|b| b.blob != blob || !blocks.contains(&b.index) || b.data.get().is_none());
+        self.0.lock().unwrap().retain(|b| {
+            if b.data.get().is_none() {
+                return Arc::strong_count(b) > 1;
+            }
+            b.blob != blob || !blocks.contains(&b.index)
+        });
     }
 
     // Publish the block before doing I/O so different chunks share the fill.
@@ -70,14 +72,16 @@ impl ReadAhead {
                 // No other reader is waiting to retry this failed fill.
                 queue.remove(i);
             }
-            return;
+        } else {
+            queue.remove(i);
+            queue.push_front(block.clone());
         }
-        queue.remove(i);
-        queue.push_front(block.clone());
         let mut ready = 0;
         queue.retain(|b| {
             if b.data.get().is_none() {
-                return true;
+                // Failed readers may have finished before either dropped
+                // its handle. Only a queue-owned empty block is abandoned.
+                return Arc::strong_count(b) > 1;
             }
             ready += 1;
             ready <= MAX_BLOCKS
@@ -97,10 +101,16 @@ impl ReadAhead {
                 "invalid RAFS range",
             ));
         }
+        // Filling the first miss may evict a cached tail. Pin the range
+        // before I/O, without an extra allocation for single-block reads.
+        let first = wanted.start / BLOCK;
+        let head = self.block(blob, first);
+        let tail: Vec<_> = (first + 1..wanted.end.div_ceil(BLOCK))
+            .map(|index| self.block(blob, index))
+            .collect();
         let mut out = Vec::with_capacity((wanted.end - wanted.start) as usize);
-        for index in wanted.start / BLOCK..wanted.end.div_ceil(BLOCK) {
-            let start = index * BLOCK;
-            let block = self.block(blob, index);
+        for block in std::iter::once(head).chain(tail) {
+            let start = block.index * BLOCK;
             let data = if let Some(data) = block.data.get() {
                 data
             } else {
@@ -160,6 +170,52 @@ mod tests {
         assert!(!cache.contains(0, BLOCK..BLOCK + 1));
         assert!(cache.contains(0, 2 * BLOCK..size));
         assert!(cache.contains(1, 0..1));
+    }
+
+    #[test]
+    fn cross_block_read_keeps_the_cached_lru_tail() {
+        let cache = ReadAhead::default();
+        let size = BLOCK + 1;
+        cache
+            .read(0, size, BLOCK..size, |off, buf| {
+                assert_eq!((off, buf.len()), (BLOCK, 1));
+                buf[0] = 2;
+                Ok(())
+            })
+            .unwrap();
+        for blob in 1..MAX_BLOCKS as u32 {
+            cache.read(blob, 1, 0..1, |_, _| Ok(())).unwrap();
+        }
+        let mut reads = Vec::new();
+        let bytes = cache
+            .read(0, size, BLOCK - 1..size, |off, buf| {
+                reads.push((off, buf.len()));
+                buf.fill(1);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(reads, [(0, CHUNK_SIZE)]);
+        assert_eq!(bytes, [1, 2]);
+        assert_eq!(cache.0.lock().unwrap().len(), MAX_BLOCKS);
+    }
+
+    #[test]
+    fn maintenance_reclaims_abandoned_fills_but_keeps_active_readers() {
+        let cache = ReadAhead::default();
+        // Both failed readers finish before either drops its handle.
+        let a = cache.block(0, 0);
+        let b = cache.block(0, 0);
+        cache.finish(&a);
+        cache.finish(&b);
+        drop((a, b));
+        let active = cache.block(1, 0);
+        cache.read(2, 1, 0..1, |_, _| Ok(())).unwrap();
+        assert!(!cache.0.lock().unwrap().iter().any(|b| b.blob == 0));
+        cache.invalidate(1, 0..1);
+        assert!(Arc::ptr_eq(&cache.block(1, 0), &active));
+        drop(active);
+        cache.invalidate(1, 0..1);
+        assert_eq!(cache.0.lock().unwrap().len(), 1);
     }
 
     #[test]

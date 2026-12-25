@@ -808,7 +808,14 @@ impl WriterThread {
                 *skipped = Some(failure);
                 return Ok(());
             }
-            if deadline.is_some() && batch.len() > 1 && (bytes >= budget || stat.entries == 0) {
+            // Below the low watermark a forced GC may only evict one key.
+            // Let large backfills commit a prefix instead of waiting for
+            // the whole batch to fit. Limit pressure retries to 64 -> 32
+            // -> 16, retaining the existing empty-map recovery below that.
+            if deadline.is_some()
+                && batch.len() > 1
+                && (batch.len() > ADD_CHUNKS_BATCH_SIZE || bytes >= budget || stat.entries == 0)
+            {
                 let (first, rest) = batch.split_at(batch.len() / 2);
                 self.do_add_chunks_sub_batch(first, deadline, skipped)?;
                 return self.do_add_chunks_sub_batch(rest, deadline, skipped);

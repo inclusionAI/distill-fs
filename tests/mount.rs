@@ -829,6 +829,106 @@ fn v6_reuses_and_repairs_cached_metadata() {
 
 #[test]
 #[ignore = "requires nydus-image v2.4.0"]
+fn v6_rejects_chunk_in_trailing_metadata_before_backfill() {
+    check_invalid_v6_range(false);
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
+fn v6_rejects_oversized_batch_before_payload_read() {
+    check_invalid_v6_range(true);
+}
+
+fn check_invalid_v6_range(batch: bool) {
+    use nydus_storage::meta::BlobChunkInfoV2Ondisk;
+    use std::os::unix::fs::FileExt;
+
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let data = b"short uncompressed chunk";
+    let mut options = vec![
+        "--fs-version",
+        "6",
+        "--features",
+        "blob-toc",
+        "--compressor",
+        "none",
+    ];
+    if batch {
+        options.extend(["--batch-size", "0x4000"]);
+        // A second, non-batched file leaves room for a larger compressed
+        // length inside the payload, independent of the trailing metadata.
+        fs::create_dir(root.path().join("source")).unwrap();
+        fs::write(root.path().join("source/z"), vec![42; 65536]).unwrap();
+    }
+    let (boot, cfg) = build_nydus_fixture(&tool, &root, data, &options);
+    let cache = tempfile::tempdir_in(&root).unwrap();
+    let index = tempfile::tempdir_in(&root).unwrap();
+    let open = |db| {
+        let index = Arc::new(IndexDB::open(index.path()).unwrap());
+        NydusImage::new(
+            &boot,
+            &cfg,
+            cache.path().to_str().unwrap(),
+            Some((db, index)),
+            None,
+        )
+        .unwrap()
+    };
+    // Reuse only the metadata cache on the second mount.
+    {
+        let warm = tempfile::tempdir_in(&root).unwrap();
+        let image = open(Arc::new(ChunkDB::new(warm.path()).unwrap()));
+        assert_eq!(read_range(&image, 0, 100, usize::MAX).unwrap(), data);
+    }
+    let id = &fixture_blobs(&root)[0];
+    let blob = boot.parent().unwrap().join(id);
+    let payload = fs::read(&blob).unwrap();
+    assert!(payload.starts_with(data));
+    let path = cache
+        .path()
+        .join("rafs-v6")
+        .join(id)
+        .with_extension("blob.meta");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    if batch {
+        // The first batch context follows two v2 entries. Its first two
+        // fields are the compressed and decoded lengths, in that order.
+        let offset = (2 * size_of::<BlobChunkInfoV2Ondisk>()) as u64;
+        let mut lengths = [0; 8];
+        file.read_exact_at(&mut lengths, offset).unwrap();
+        let len = data.len() as u32;
+        assert_eq!(lengths[..4], len.to_le_bytes());
+        assert_eq!(lengths[4..], len.to_le_bytes());
+        assert_eq!(payload[data.len()], 42);
+        file.write_all_at(&(len + 1).to_le_bytes(), offset).unwrap();
+    } else {
+        // Both chunk formats store the compressed offset in the low 40
+        // bits of the second word. Leave the length and flags untouched.
+        assert!(payload.len() > 1024 + data.len());
+        file.write_all_at(&1024u64.to_le_bytes()[..5], 8).unwrap();
+    }
+    let chunks = tempfile::tempdir_in(&root).unwrap();
+    let db = Arc::new(ChunkDB::new(chunks.path()).unwrap());
+    let image = open(db.clone());
+    if batch {
+        // With metadata already cached, a payload GET would hit EOF.
+        fs::File::create(blob).unwrap();
+    }
+    let err = read_range(&image, 0, 1, usize::MAX).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    drop(image);
+    assert!(!db
+        .has_chunk(&CheckSum::from_data(data, CheckSumMethod::Blake3))
+        .unwrap());
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
 fn v6_rejects_a_damaged_digest_table_before_backfill() {
     let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
     let root = tempfile::tempdir().unwrap();
