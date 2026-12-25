@@ -1,0 +1,25 @@
+Cargo.toml
+  s_469f9bd61fce41::t_fc8a8b8258623d 3
+Cargo.lock
+  s_469f9bd61fce41::t_331fe08632eb95 531
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "3e9fa6148217e5b474eee1f7ee3175cbbd676344",
+  "prompts": {},
+  "sessions": {
+    "s_469f9bd61fce41": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2abc6-3960-7232-af35-803ce8baa77a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_22b191b78e9370": 2,
+    "t_fc8a8b8258623d": 2
+  }
+}
