@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{readahead::ReadAhead, BlobChunkInfo, CheckSum, NydusImage, ZeroCopyWriter};
+use super::{BlobChunkInfo, CheckSum, NydusImage, ZeroCopyWriter};
 use once_cell::sync::OnceCell;
 use std::collections::VecDeque;
 use std::io;
@@ -20,13 +20,13 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 impl NydusImage {
-    pub(super) fn read_logical_chunk<const LIMIT: u64>(
+    pub(super) fn read_logical_chunk(
         &self,
         checksum: CheckSum,
         info: &dyn BlobChunkInfo,
         range: Range<usize>,
         writer: &mut dyn ZeroCopyWriter,
-        ranges: Option<&ReadAhead<LIMIT>>,
+        physical: Range<u64>,
         load: impl FnOnce() -> io::Result<Vec<u8>>,
     ) -> io::Result<usize> {
         if self.chunk_db.is_none() || checksum.raw == [0; 32] {
@@ -43,13 +43,7 @@ impl NydusImage {
         }
         // Coalesce peer and origin reads without holding the cache lock during I/O.
         let data = chunk.data.get_or_try_init(|| -> io::Result<_> {
-            // Batch members may have a zero compressed size but still
-            // depend on the window containing the batch start.
-            let physical = || {
-                let start = info.compressed_offset();
-                start..info.compressed_end().max(start + 1)
-            };
-            let cached = || ranges.is_some_and(|r| r.contains(info.blob_index(), physical()));
+            let cached = || self.ranges.contains(info.blob_index(), physical.clone());
             let peer = match &self.peer {
                 Some(client) if !cached() => client.read_chunk_blocking(&checksum, whole),
                 _ => None,
@@ -68,9 +62,7 @@ impl NydusImage {
                 Some(data) => data,
                 None => origin().inspect_err(|_| {
                     // Let the next read fetch fresh bytes after a decode or digest failure.
-                    if let Some(ranges) = ranges {
-                        ranges.invalidate(info.blob_index(), physical());
-                    }
+                    self.ranges.invalidate(info.blob_index(), physical);
                 })?,
             };
             let data = Arc::new(data);

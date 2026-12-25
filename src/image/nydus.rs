@@ -22,9 +22,9 @@ mod v6;
 use crate::backend::cache::Cache;
 #[cfg(target_os = "linux")]
 use crate::backend::cache_write_budget::{CacheWriteBudget, CacheWritePermit};
-#[cfg(target_os = "linux")]
-use crate::backend::chunkdb::CheckSumMethod;
 use crate::backend::chunkdb::{CheckSum, ChunkDB};
+#[cfg(target_os = "linux")]
+use crate::backend::chunkdb::{CheckSumMethod, CHUNK_STORE_BATCH_SIZE};
 use crate::backend::general::GeneralBackend;
 use crate::backend::indexdb::IndexDB;
 use crate::backend::peer::LocalChunkClient;
@@ -85,8 +85,6 @@ use tracing::warn;
 
 #[cfg(target_os = "linux")]
 const CHUNK_STORE_REQ_BUF_SIZE: usize = 4096;
-#[cfg(target_os = "linux")]
-const CHUNK_STORE_BATCH_SIZE: usize = 64;
 #[cfg(target_os = "linux")]
 const CACHE_WRITE_SLOTS: usize = 64;
 #[cfg(target_os = "linux")]
@@ -168,9 +166,7 @@ struct V5Reader {
     blobs: HashMap<u32, Arc<BlobInfo>>,
     readers: Mutex<HashMap<String, Arc<dyn Backend>>>,
     backend: GeneralBackend,
-    #[cfg(target_os = "linux")]
-    ranges: Option<readahead::ReadAhead<{ 48 << 20 }>>,
-    cache_dir: String,
+    cache_dir: Option<String>,
 }
 
 pub struct NydusImage {
@@ -182,6 +178,8 @@ pub struct NydusImage {
     chunk_db: Option<Arc<ChunkDB>>,
     #[cfg(target_os = "linux")]
     recent: chunk::RecentChunks,
+    #[cfg(target_os = "linux")]
+    ranges: readahead::ReadAhead,
     #[cfg(target_os = "linux")]
     peer: Option<Arc<LocalChunkClient>>,
     #[cfg(target_os = "linux")]
@@ -248,10 +246,8 @@ impl NydusImage {
                 blobs,
                 readers: Mutex::new(HashMap::new()),
                 backend: GeneralBackend::from_config(backend)?,
-                cache_dir: cache_dir.to_owned(),
-                #[cfg(target_os = "linux")]
-                ranges: (chunk_db.is_some() && !cache_dir.is_empty())
-                    .then(readahead::ReadAhead::default),
+                cache_dir: (chunk_db.is_none() && !cache_dir.is_empty())
+                    .then(|| cache_dir.to_owned()),
             })
         };
         #[cfg(target_os = "linux")]
@@ -294,6 +290,8 @@ impl NydusImage {
             chunk_db,
             #[cfg(target_os = "linux")]
             recent: chunk::RecentChunks::default(),
+            #[cfg(target_os = "linux")]
+            ranges: readahead::ReadAhead::default(),
             #[cfg(target_os = "linux")]
             peer: local_chunk_client,
             #[cfg(target_os = "linux")]
@@ -388,11 +386,11 @@ impl V5Reader {
                 "Failed to get blob reader."
             );
         })?;
-        let reader: Arc<dyn Backend> = if self.ranges.is_some() || self.cache_dir.is_empty() {
-            Arc::new(reader)
-        } else {
-            let cache_file = format!("{}/{}", self.cache_dir, blob_id);
+        let reader: Arc<dyn Backend> = if let Some(dir) = &self.cache_dir {
+            let cache_file = format!("{dir}/{blob_id}");
             Arc::new(Cache::new(reader, &cache_file).map_err(new_std_io_error)?)
+        } else {
+            Arc::new(reader)
         };
         readers.insert(blob_id, reader.clone());
         Ok(reader)
@@ -412,7 +410,12 @@ impl V5Reader {
     }
 
     #[cfg(target_os = "linux")]
-    fn read_chunk_data(&self, chunk: &dyn BlobChunkInfo, blob: &BlobInfo) -> io::Result<Vec<u8>> {
+    fn read_chunk_data(
+        &self,
+        chunk: &dyn BlobChunkInfo,
+        blob: &BlobInfo,
+        ranges: Option<&readahead::ReadAhead>,
+    ) -> io::Result<Vec<u8>> {
         if chunk.is_encrypted() {
             return Err(io::Error::new(
                 ErrorKind::Unsupported,
@@ -436,28 +439,18 @@ impl V5Reader {
 
         let reader = self.get_blob_reader(blob)?;
         let offset = chunk.compressed_offset();
-        let mut compressed = Vec::with_capacity(compressed_size);
-        if let Some(ranges) = &self.ranges {
-            // Keep the existing v5 aligned GETs. A chunk straddling two
-            // blocks must reuse the first block and fetch only the second.
-            let block = crate::backend::CHUNK_SIZE as u64;
-            let mut pos = offset;
-            while pos < chunk.compressed_end() {
-                let start = pos / block * block;
-                let end = (start + block).min(chunk.compressed_end());
-                let part = ranges.read(
-                    blob.blob_index(),
-                    pos..end,
-                    || Ok(start..(start + block).min(reader.size())),
-                    |off, buf| Self::read_blob_range(reader.as_ref(), off, buf),
-                )?;
-                compressed.extend_from_slice(&part);
-                pos = end;
-            }
+        let mut compressed = if let Some(ranges) = ranges {
+            ranges.read(
+                blob.blob_index(),
+                reader.size(),
+                offset..chunk.compressed_end(),
+                |off, buf| Self::read_blob_range(reader.as_ref(), off, buf),
+            )?
         } else {
-            compressed.resize(compressed_size, 0);
+            let mut compressed = vec![0; compressed_size];
             Self::read_blob_range(reader.as_ref(), offset, &mut compressed)?;
-        }
+            compressed
+        };
 
         if !chunk.is_compressed() {
             if compressed.len() < uncompressed_size {
@@ -665,9 +658,13 @@ impl NydusImage {
             chunk_info.as_ref(),
             chunk_offset..chunk_offset + wanted,
             w,
-            reader.ranges.as_ref(),
+            chunk_info.compressed_offset()..chunk_info.compressed_end(),
             || {
-                let data = reader.read_chunk_data(chunk_info.as_ref(), &blob)?;
+                let data = reader.read_chunk_data(
+                    chunk_info.as_ref(),
+                    &blob,
+                    self.chunk_db.as_ref().map(|_| &self.ranges),
+                )?;
                 if data.len() != chunk_uncompressed {
                     return Err(io::Error::new(
                         ErrorKind::InvalidData,

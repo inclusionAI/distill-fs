@@ -60,6 +60,8 @@ const GC_BATCH: usize = 128;
 const LRU_SAMPLE: usize = GC_BATCH * 16;
 const ACCESS_BATCH_SIZE: usize = 1024;
 const ADD_CHUNKS_BATCH_SIZE: usize = 16;
+pub(crate) const CHUNK_STORE_BATCH_SIZE: usize = 64;
+const CHUNK_STORE_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const ACCESS_REFRESH_INTERVAL_SECS: u64 = 300;
 const ACCESS_UPDATE_MIN_INTERVAL_SECS: u64 = 60;
 const DEFAULT_GC_EXPIRE_SECS: u64 = 24 * 60 * 60;
@@ -675,10 +677,33 @@ impl WriterThread {
     }
 
     fn do_add_chunks_batch(&self, batch: &ChunkBatch) -> anyhow::Result<()> {
-        for chunks in batch.chunks.chunks(ADD_CHUNKS_BATCH_SIZE) {
-            self.do_add_chunks_sub_batch(chunks, batch.deadline)?;
+        let mut pending = batch.chunks.as_slice();
+        let mut skipped = None;
+        while !pending.is_empty() {
+            let count = if batch.deadline.is_some() {
+                Self::backfill_batch_len(pending)
+            } else {
+                pending.len().min(ADD_CHUNKS_BATCH_SIZE)
+            };
+            let (chunks, rest) = pending.split_at(count);
+            self.do_add_chunks_sub_batch(chunks, batch.deadline, &mut skipped)?;
+            pending = rest;
         }
-        Ok(())
+        skipped.map_or(Ok(()), Err)
+    }
+
+    fn backfill_batch_len(chunks: &[(CheckSum, Arc<Vec<u8>>)]) -> usize {
+        let mut bytes = 0;
+        let mut count = 0;
+        for (_, data) in chunks.iter().take(CHUNK_STORE_BATCH_SIZE) {
+            // A single oversized chunk must still make progress on its own.
+            if count > 0 && bytes + data.len() > CHUNK_STORE_BATCH_BYTES {
+                break;
+            }
+            bytes += data.len();
+            count += 1;
+        }
+        count
     }
 
     // Own the transaction here so all error paths release the writer
@@ -718,6 +743,7 @@ impl WriterThread {
         &self,
         batch: &[(CheckSum, Arc<Vec<u8>>)],
         deadline: Option<Instant>,
+        skipped: &mut Option<anyhow::Error>,
     ) -> anyhow::Result<()> {
         let check_deadline = || {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -775,14 +801,24 @@ impl WriterThread {
             if deadline.is_some() && batch.iter().any(oversized) {
                 // Cache the runs on both sides of an impossible value.
                 for part in batch.split(oversized).filter(|part| !part.is_empty()) {
-                    self.do_add_chunks_sub_batch(part, deadline)?;
+                    self.do_add_chunks_sub_batch(part, deadline, skipped)?;
                 }
-                return Err(failure);
+                // A byte boundary can isolate the impossible value. Still try
+                // later sub-batches before reporting the skipped chunk.
+                *skipped = Some(failure);
+                return Ok(());
             }
-            if deadline.is_some() && batch.len() > 1 && (bytes >= budget || stat.entries == 0) {
+            // Below the low watermark a forced GC may only evict one key.
+            // Let large backfills commit a prefix instead of waiting for
+            // the whole batch to fit. Limit pressure retries to 64 -> 32
+            // -> 16, retaining the existing empty-map recovery below that.
+            if deadline.is_some()
+                && batch.len() > 1
+                && (batch.len() > ADD_CHUNKS_BATCH_SIZE || bytes >= budget || stat.entries == 0)
+            {
                 let (first, rest) = batch.split_at(batch.len() / 2);
-                self.do_add_chunks_sub_batch(first, deadline)?;
-                return self.do_add_chunks_sub_batch(rest, deadline);
+                self.do_add_chunks_sub_batch(first, deadline, skipped)?;
+                return self.do_add_chunks_sub_batch(rest, deadline, skipped);
             }
             if bytes >= budget {
                 return Err(failure);
