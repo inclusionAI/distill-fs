@@ -66,7 +66,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 #[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -93,6 +93,9 @@ const CACHE_WRITE_SLOT_BYTES: usize = 16 * 1024 * 1024;
 const CACHE_WRITE_MAX_AGE: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
 const MAP_FULL_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "linux")]
+static READDIR_INODE_WARN: RateLimitedLog = RateLimitedLog::new(30);
 
 #[cfg(target_os = "linux")]
 struct ChunkStoreRequest {
@@ -190,6 +193,10 @@ pub struct NydusImage {
     store_tx: Option<SyncSender<ChunkStoreRequest>>,
     #[cfg(target_os = "linux")]
     store_worker: Option<thread::JoinHandle<()>>,
+    #[cfg(target_os = "linux")]
+    no_open: AtomicBool,
+    #[cfg(target_os = "linux")]
+    no_opendir: AtomicBool,
     #[cfg(target_os = "linux")]
     store_dropped_count: AtomicU64,
     #[cfg(target_os = "linux")]
@@ -303,6 +310,10 @@ impl NydusImage {
             #[cfg(target_os = "linux")]
             store_worker,
             #[cfg(target_os = "linux")]
+            no_open: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            no_opendir: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
             store_dropped_count: AtomicU64::new(0),
             #[cfg(target_os = "linux")]
             store_warn_limiter: RateLimitedLog::new(5),
@@ -350,6 +361,20 @@ impl NydusImage {
         } else {
             ino
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn mode_to_d_type(mode: u32) -> u32 {
+    match mode & libc::S_IFMT {
+        libc::S_IFREG => libc::DT_REG as u32,
+        libc::S_IFDIR => libc::DT_DIR as u32,
+        libc::S_IFLNK => libc::DT_LNK as u32,
+        libc::S_IFCHR => libc::DT_CHR as u32,
+        libc::S_IFBLK => libc::DT_BLK as u32,
+        libc::S_IFIFO => libc::DT_FIFO as u32,
+        libc::S_IFSOCK => libc::DT_SOCK as u32,
+        _ => libc::DT_UNKNOWN as u32,
     }
 }
 
@@ -577,7 +602,8 @@ impl NydusImage {
         ino: u64,
         size: u32,
         offset: u64,
-        add_entry: &mut dyn FnMut(DirEntry) -> io::Result<usize>,
+        need_inode: bool,
+        mut add_entry: impl FnMut(DirEntry, Option<Arc<dyn RafsInode>>) -> io::Result<usize>,
     ) -> io::Result<()> {
         if size == 0 {
             return Ok(());
@@ -587,15 +613,46 @@ impl NydusImage {
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         }
 
-        let mut handler = |_inode, name: OsString, ino, offset| match add_entry(DirEntry {
-            ino: self.to_fuse_ino(ino),
-            offset,
-            type_: 0,
-            name: name.as_os_str().as_bytes(),
-        }) {
-            Ok(0) => Ok(RafsInodeWalkAction::Break),
-            Ok(_) => Ok(RafsInodeWalkAction::Continue),
-            Err(e) => Err(e),
+        let mut handler = |inode: Option<Arc<dyn RafsInode>>, name: OsString, ino, offset| {
+            // A zero inode number is never valid, and RAFS v6 asserts on it in `ino()`.
+            if ino == 0 {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            let is_dot = name == DOT || name == DOTDOT;
+            let inode = match inode {
+                Some(inode) => Some(inode),
+                None if is_dot => None,
+                // Only readdirplus needs the inode itself. Plain readdir reports
+                // DT_UNKNOWN so one unreadable child does not fail the whole page.
+                None => match self.sb.get_inode(ino, false) {
+                    Ok(inode) => Some(inode),
+                    Err(e) if !need_inode => {
+                        rate_limited_log!(READDIR_INODE_WARN, {
+                            warn!(ino, err = debug(e), "Directory entry inode unreadable.");
+                        });
+                        None
+                    }
+                    Err(e) => return Err(e),
+                },
+            };
+            let type_ = match &inode {
+                _ if is_dot => libc::DT_DIR as u32,
+                Some(inode) => mode_to_d_type(inode.get_attr().mode),
+                None => libc::DT_UNKNOWN as u32,
+            };
+            match add_entry(
+                DirEntry {
+                    ino: self.to_fuse_ino(ino),
+                    offset,
+                    type_,
+                    name: name.as_os_str().as_bytes(),
+                },
+                inode,
+            ) {
+                Ok(0) => Ok(RafsInodeWalkAction::Break),
+                Ok(_) => Ok(RafsInodeWalkAction::Continue),
+                Err(e) => Err(e),
+            }
         };
 
         parent.walk_children_inodes(offset, &mut handler)?;
@@ -691,10 +748,14 @@ impl fuse_backend_rs::api::filesystem::FileSystem for NydusImage {
         opts.insert(FsOptions::ASYNC_DIO);
         opts.insert(FsOptions::BIG_WRITES);
         opts.insert(FsOptions::MAX_PAGES);
-        if capable.contains(FsOptions::ZERO_MESSAGE_OPEN) {
+        let no_open = capable.contains(FsOptions::ZERO_MESSAGE_OPEN);
+        let no_opendir = capable.contains(FsOptions::ZERO_MESSAGE_OPENDIR);
+        self.no_open.store(no_open, Ordering::Release);
+        self.no_opendir.store(no_opendir, Ordering::Release);
+        if no_open {
             opts.insert(FsOptions::ZERO_MESSAGE_OPEN);
         }
-        if capable.contains(FsOptions::ZERO_MESSAGE_OPENDIR) {
+        if no_opendir {
             opts.insert(FsOptions::ZERO_MESSAGE_OPENDIR);
         }
         Ok(opts)
@@ -747,7 +808,22 @@ impl fuse_backend_rs::api::filesystem::FileSystem for NydusImage {
         _flags: u32,
         _fuse_flags: u32,
     ) -> io::Result<(Option<Self::Handle>, OpenOptions, Option<u32>)> {
+        if self.no_open.load(Ordering::Acquire) {
+            return Err(io::Error::from_raw_os_error(libc::ENOSYS));
+        }
         Ok((None, OpenOptions::KEEP_CACHE, None))
+    }
+
+    fn opendir(
+        &self,
+        _ctx: &Context,
+        _inode: Self::Inode,
+        _flags: u32,
+    ) -> io::Result<(Option<Self::Handle>, OpenOptions)> {
+        if self.no_opendir.load(Ordering::Acquire) {
+            return Err(io::Error::from_raw_os_error(libc::ENOSYS));
+        }
+        Ok((None, OpenOptions::empty()))
     }
 
     fn read(
@@ -895,7 +971,9 @@ impl fuse_backend_rs::api::filesystem::FileSystem for NydusImage {
         offset: u64,
         add_entry: &mut dyn FnMut(DirEntry) -> io::Result<usize>,
     ) -> io::Result<()> {
-        self.do_readdir(inode, size, offset, add_entry)
+        self.do_readdir(inode, size, offset, false, |dir_entry, _| {
+            add_entry(dir_entry)
+        })
     }
 
     fn readdirplus(
@@ -907,8 +985,11 @@ impl fuse_backend_rs::api::filesystem::FileSystem for NydusImage {
         offset: u64,
         add_entry: &mut dyn FnMut(DirEntry, Entry) -> io::Result<usize>,
     ) -> io::Result<()> {
-        self.do_readdir(inode, size, offset, &mut |dir_entry| {
-            let inode = self.sb.get_inode(self.to_rafs_ino(dir_entry.ino), false)?;
+        self.do_readdir(inode, size, offset, true, |dir_entry, inode| {
+            let inode = match inode {
+                Some(inode) => inode,
+                None => self.sb.get_inode(self.to_rafs_ino(dir_entry.ino), false)?,
+            };
             add_entry(dir_entry, self.get_inode_entry(inode.as_ref()))
         })
     }
@@ -964,6 +1045,20 @@ mod tests {
             assert!(!open()?.list_all_chunks()?.is_empty());
         }
         Ok(())
+    }
+
+    #[test]
+    fn mode_to_d_type_maps_posix_file_types() {
+        assert_eq!(mode_to_d_type(libc::S_IFREG | 0o644), libc::DT_REG as u32);
+        assert_eq!(mode_to_d_type(libc::S_IFDIR | 0o755), libc::DT_DIR as u32);
+        assert_eq!(mode_to_d_type(libc::S_IFLNK | 0o777), libc::DT_LNK as u32);
+        // Overlayfs whiteout is a 0/0 character device (S_IFCHR).
+        assert_eq!(mode_to_d_type(libc::S_IFCHR), libc::DT_CHR as u32);
+        assert_eq!(mode_to_d_type(libc::S_IFBLK | 0o660), libc::DT_BLK as u32);
+        assert_eq!(mode_to_d_type(libc::S_IFIFO | 0o644), libc::DT_FIFO as u32);
+        assert_eq!(mode_to_d_type(libc::S_IFSOCK | 0o755), libc::DT_SOCK as u32);
+        assert_eq!(mode_to_d_type(0), libc::DT_UNKNOWN as u32);
+        assert_eq!(mode_to_d_type(libc::S_IFMT), libc::DT_UNKNOWN as u32);
     }
 
     #[test]
