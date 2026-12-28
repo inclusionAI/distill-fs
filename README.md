@@ -225,6 +225,56 @@ cargo run --bin distill_fs -- mount \
   --mountpoint /mnt/nydus
 ```
 
+#### Optional registry sources
+
+For a Nydus mount with a registry backend, `SANDBOXD_PULL_CONFIG` may
+point to the same read-only JSON file used by sandboxd. Each mount reads
+the file once. Keep the original registry host, repository, credentials and
+proxy settings in `--cfg`.
+
+```json
+{
+  "repositories": ["origin.example/team/image"],
+  "mirrors": {"origin.example": "https://cache.example"},
+  "routes": {"origin.example/team/image": ["https://current.example", "https://previous.example"]},
+  "ca": "/etc/pull/ca",
+  "cert": "/etc/pull/cert",
+  "key": "/etc/pull/key"
+}
+```
+
+Use an explicit repository name without a tag or digest, HTTPS origins
+without a trailing slash, a PEM CA bundle, a PEM certificate and a PKCS#8
+private key. Supply just the current owner during normal operation. Add the
+previous owner as the second route during a topology transition. Unconfigured
+repositories, unreadable files, invalid credentials at load time and malformed
+routes leave the original reader in place.
+
+For blob sizes and byte ranges the reader tries the mirror, each distinct owner
+in order and finally the original Nydus registry reader. Only the original
+reader uses registry credentials, redirects and the configured registry proxy.
+Optional endpoints use mutual TLS, receive the original Host header and must
+return Docker-Content-Digest and Content-Length. GET also requires a matching
+206 Content-Range. A miss or invalid response advances to the next source.
+One failed mirror request or three consecutive owner errors pause that source
+for five seconds. A 404 counts as a miss. When every source fails, the read
+reports an error.
+
+RAFS v5 wraps the registry reader directly. Native v6 retains Nydus filecache
+and chunk validation via its HTTP backend. A mount with optional sources opens
+one ephemeral listener on 127.0.0.1 in the same process. It accepts HEAD and
+ranged GET for that mount's blob IDs under a random path. When using an
+environment HTTP proxy, exclude 127.0.0.1 via NO_PROXY. If the listener cannot
+start or the system would proxy loopback traffic, v6 keeps the original backend.
+
+On a dedicated Linux host with FUSE privileges, Python 3.10+, OpenSSL and
+nydus-image v2.4.0, exercise the source order and failures with local endpoints.
+
+```bash
+cargo build --locked --bin distill_fs
+python3 tests/pull_sources.py --binary target/debug/distill_fs --nydus-image "$DISTILL_FS_NYDUS_IMAGE"
+```
+
 ## Enabling Dedup
 
 Dedup is optional for both raw and Nydus mounts. To enable it, configure both:

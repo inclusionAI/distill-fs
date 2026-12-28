@@ -17,6 +17,8 @@ mod chunk;
 #[cfg(target_os = "linux")]
 mod readahead;
 #[cfg(target_os = "linux")]
+mod registry;
+#[cfg(target_os = "linux")]
 mod v6;
 
 use crate::backend::cache::Cache;
@@ -156,7 +158,7 @@ impl ChunkStoreWorker {
 }
 
 enum NydusReader {
-    V5(V5Reader),
+    V5(Box<V5Reader>),
     #[cfg(target_os = "linux")]
     V6(v6::V6Reader),
 }
@@ -242,13 +244,13 @@ impl NydusImage {
                 .into_iter()
                 .map(|blob| (blob.blob_index(), blob))
                 .collect();
-            NydusReader::V5(V5Reader {
+            NydusReader::V5(Box::new(V5Reader {
                 blobs,
                 readers: Mutex::new(HashMap::new()),
-                backend: GeneralBackend::from_config(backend)?,
+                backend: GeneralBackend::from_config(backend)?.with_sources(),
                 cache_dir: (chunk_db.is_none() && !cache_dir.is_empty())
                     .then(|| cache_dir.to_owned()),
-            })
+            }))
         };
         #[cfg(target_os = "linux")]
         let chunk_db = chunk_db.filter(|_| match &reader {

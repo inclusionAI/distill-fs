@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::backend::{Backend, BackendEx};
+use crate::backend::{sources::Sources, Backend, BackendEx};
 use crate::utils::new_std_io_error;
 use nydus_api::BackendConfigV2;
 use nydus_storage::backend::{BlobBackend, BlobReader};
@@ -64,6 +64,7 @@ impl BackendEx for BackendReader {
 
 pub struct GeneralBackend {
     backend_cfg: BackendConfigV2,
+    sources: Option<Arc<Sources>>,
     backend: Arc<dyn BlobBackend + Send + Sync>,
 }
 
@@ -88,12 +89,22 @@ impl GeneralBackend {
         let backend = BlobFactory::new_backend(&cfg, "distill_fs").map_err(new_std_io_error)?;
         Ok(Self {
             backend_cfg: cfg,
+            sources: None,
             backend,
         })
     }
 
+    pub(crate) fn with_sources(mut self) -> Self {
+        self.sources = Sources::from_config(&self.backend_cfg);
+        self
+    }
+
     pub fn get_reader(&self, object: &str) -> io::Result<BackendReader> {
         let reader = self.backend.get_reader(object).map_err(new_std_io_error)?;
+        let reader = match &self.sources {
+            Some(sources) => sources.reader(object, reader),
+            None => reader,
+        };
         BackendReader::new(object, reader)
     }
 

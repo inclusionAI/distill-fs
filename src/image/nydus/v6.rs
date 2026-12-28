@@ -36,6 +36,7 @@ pub(super) struct V6Reader {
     shared_blobs: HashMap<u32, SharedBlob>,
     // Fields drop in order. Release the device before collecting its filecache.
     _cache: CacheLifetime,
+    _sources: Option<super::registry::RegistryReads>,
 }
 
 // Nydus 2.4 couples loading the digest table to filecache validation.
@@ -209,6 +210,10 @@ impl V6Reader {
             }),
             ..Default::default()
         });
+        let sources = config
+            .backend
+            .as_mut()
+            .and_then(|backend| super::registry::RegistryReads::install(backend, &blobs));
         let config = Arc::new(config);
         let device = BlobDevice::new(&config, &blobs)?;
         let mut shared_blobs = HashMap::new();
@@ -236,6 +241,7 @@ impl V6Reader {
         Ok(Self {
             device,
             _cache: lifetime,
+            _sources: sources,
             shared_blobs,
         })
     }
