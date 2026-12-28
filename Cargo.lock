@@ -553,7 +553,6 @@ dependencies = [
  "opentelemetry_sdk",
  "rand",
  "redis",
- "reqwest",
  "rustix",
  "serde_json",
  "sha2",

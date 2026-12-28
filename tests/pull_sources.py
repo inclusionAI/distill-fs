@@ -14,6 +14,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 MIB = 1 << 20
 
@@ -69,8 +70,6 @@ def certificates(root):
     )
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(root / "cert", root / "key")
-    context.load_verify_locations(root / "ca")
-    context.verify_mode = ssl.CERT_REQUIRED
     return context
 
 
@@ -84,19 +83,23 @@ class BlobHandler(BaseHTTPRequestHandler):
         state = self.server.state
         role = self.server.role
         state["calls"].append((role, self.command, self.headers.get("Range")))
-        if role != "origin" and (
-            self.headers.get("Authorization")
-            or self.headers.get("Host") != state["host"]
-        ):
+        if (
+            role == "local"
+            and (
+                self.headers.get("Authorization")
+                or self.headers.get("Host") != state["local_host"]
+            )
+        ) or (role == "df" and self.headers.get("Host") != state["host"]):
             state["violation"] = True
             return self.send_error(403)
-        match = re.fullmatch(r"/v2/team/image/blobs/sha256:([0-9a-f]{64})", self.path)
+        match = re.fullmatch(
+            r"/v2/team/image/blobs/sha256:([0-9a-f]{64})", urlsplit(self.path).path
+        )
         if not match:
             return self.send_error(404)
         mode = state[role]
-        if role in ("local", "old") and "parent" in state:
-            if (role == "old") != (match[1] == state["parent"]):
-                return self.send_error(404)
+        if role == "local" and match[1] == state.get("parent"):
+            return self.send_error(404)
         if isinstance(mode, int):
             return self.send_error(mode)
         if self.command == "GET" and "parent" in state:
@@ -110,11 +113,13 @@ class BlobHandler(BaseHTTPRequestHandler):
                 return self.send_error(416)
             start, end = int(span[1]), min(end, int(span[2]))
             self.send_response(206)
-            pos = start + int(mode == "wrong_range")
+            if mode == "short":
+                end -= 1
+            pos = start
             self.send_header("Content-Range", f"bytes {pos}-{end}/{size}")
         else:
             self.send_response(200)
-        digest = "0" * 64 if mode == "wrong_digest" else match[1]
+        digest = match[1]
         self.send_header("Docker-Content-Digest", "sha256:" + digest)
         self.send_header("Content-Length", str(end - start + 1))
         self.end_headers()
@@ -154,7 +159,7 @@ def serve(state, role, tls):
 def mount(binary, root, work, config, dedup, proxy=False):
     mnt = work / "mnt"
     mnt.mkdir()
-    env = {**os.environ, "TMPDIR": str(work)}
+    env = {**os.environ, "SSL_CERT_FILE": str(root / "ca"), "TMPDIR": str(work)}
     # Avoid depending on developer or CI proxy settings.
     for key in list(env):
         if key.lower() in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
@@ -200,86 +205,63 @@ def mount(binary, root, work, config, dedup, proxy=False):
             print(log.read(1600).decode(errors="replace"))
             raise
         finally:
-            if os.path.ismount(mnt):
-                subprocess.run(["umount", mnt], check=True, timeout=10)
+            proc.terminate()
             try:
                 proc.wait(10)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
                 raise
+            finally:
+                if os.path.ismount(mnt):
+                    subprocess.run(["umount", mnt], check=True, timeout=10)
         if proc.returncode:
+            log.seek(max(log.seek(0, 2) - 1600, 0))
+            print(log.read(1600).decode(errors="replace"))
             raise RuntimeError(f"mount exited with {proc.returncode}")
 
 
 def exercise(args, root, state, config, version, dedup, expected):
     # Each case starts with a fresh mount, filecache and ChunkDB.
+    cfg = json.dumps(config)
     cases = [
-        ("disabled", None, "ok", "ok", "ok", "ok", ["origin"]),
-        ("invalid", "{", "ok", "ok", "ok", "ok", ["origin"]),
+        ("disabled", None, "ok", "ok", "ok", ["origin"]),
+        ("invalid", "{", "ok", "ok", "ok", ["origin"]),
         (
             "unlisted",
-            json.dumps(dict(config, repositories=[])),
-            "ok",
-            "ok",
-            "ok",
-            "ok",
-            ["origin"],
-        ),
-        (
-            "missing_identity",
-            json.dumps(dict(config, key=str(root / "absent"))),
-            "ok",
+            json.dumps({"other.test/team/image": state["local_host"]}),
             "ok",
             "ok",
             "ok",
             ["origin"],
         ),
         (
-            "single_owner",
-            json.dumps(
-                dict(config, routes={k: v[:1] for k, v in config["routes"].items()})
-            ),
-            502,
-            404,
+            "invalid_host",
+            json.dumps(dict.fromkeys(config, "https://bad/path")),
             "ok",
             "ok",
-            ["df", "local", "origin"],
+            "ok",
+            ["origin"],
         ),
-        ("cache", json.dumps(config), "ok", 404, 404, 404, ["df"]),
-        ("unsynced", json.dumps(config), 502, "ok", 404, 404, ["df", "local"]),
-        ("migration", json.dumps(config), 502, 404, "ok", 404, ["df", "local", "old"]),
-        (
-            "origin",
-            json.dumps(config),
-            502,
-            404,
-            404,
-            "ok",
-            ["df", "local", "old", "origin"],
-        ),
-        (
-            "invalid_reply",
-            json.dumps(config),
-            "wrong_digest",
-            "wrong_range",
-            "ok",
-            404,
-            ["df", "local", "old"],
-        ),
-        ("late_failure", json.dumps(config), "ok", "ok", 404, 404, ["df", "local"]),
+        ("no_proxy", cfg, 404, "ok", 404, ["local"]),
+        ("cache", cfg, "ok", 404, 404, ["df"]),
+        ("unsynced", cfg, 502, "ok", 404, ["df", "local"]),
+        ("cache_miss", cfg, 404, "ok", 404, ["df", "local"]),
+        ("origin", cfg, 502, 404, "ok", ["df", "local", "origin"]),
+        ("throttled", cfg, 502, 429, "ok", ["df", "local", "origin"]),
+        ("short_read", cfg, 502, "short", "ok", ["df", "local", "origin"]),
+        ("late_failure", cfg, "ok", "ok", 404, ["df", "local"]),
     ]
     if version == "6":
-        cases.append(
-            ("loopback_proxy", json.dumps(config), "ok", "ok", "ok", "ok", ["origin"])
+        cases.append(("loopback_proxy", cfg, "ok", "ok", "ok", ["origin"]))
+    for name, cfg, mirror, local, origin, order in cases:
+        (root / "backend").write_text(
+            state["proxied" if version == "5" and "df" in order else "direct"]
         )
-    for name, cfg, mirror, local, old, origin, order in cases:
         # The same optional endpoints must be completely ignored by native v6.
         if version == "6":
             origin, order = "ok", ["origin"]
-        state.update(
-            calls=[], violation=False, df=mirror, local=local, old=old, origin=origin
-        )
+        state.update(calls=[], violation=False, df=mirror, local=local, origin=origin)
         with tempfile.TemporaryDirectory(dir=root) as temp:
             with mount(
                 args.binary, root, Path(temp), cfg, dedup, name == "loopback_proxy"
@@ -313,7 +295,6 @@ def exercise(args, root, state, config, version, dedup, expected):
         violation=False,
         df="ok",
         local=404,
-        old=404,
         origin="ok" if version == "6" else 404,
     )
     with tempfile.TemporaryDirectory(dir=root) as temp:
@@ -328,7 +309,7 @@ def exercise(args, root, state, config, version, dedup, expected):
                     pass
                 else:
                     raise AssertionError("read succeeded despite missing blob")
-    order = ["origin"] if version == "6" else ["df", "local", "old", "origin"]
+    order = ["origin"] if version == "6" else ["df", "local", "origin"]
     assert list(dict.fromkeys(c[0] for c in state["calls"])) == order
     assert not state["violation"]
     print(f"PASS v{version} dedup={dedup} all_miss read_error", flush=True)
@@ -348,17 +329,9 @@ def run(args, root):
     with contextlib.ExitStack() as stack:
         origin = stack.enter_context(serve(state, "origin", None))
         host = state["host"] = origin.replace("127.0.0.1", "localhost")
-        urls = [
-            "https://" + stack.enter_context(serve(state, role, tls))
-            for role in ("df", "local", "old")
-        ]
-        key = host + "/team/image"
-        config = dict(
-            repositories=[key],
-            mirrors={host: urls[0]},
-            routes={key: urls[1:]},
-            **{k: str(root / k) for k in ("cert", "key", "ca")},
-        )
+        proxy = "http://" + stack.enter_context(serve(state, "df", None))
+        state["local_host"] = stack.enter_context(serve(state, "local", tls))
+        config = {host + "/team/image": state["local_host"]}
         backend = dict(
             host=host,
             repo="team/image",
@@ -368,9 +341,11 @@ def run(args, root):
             retry_limit=0,
             registry_token=os.urandom(12).hex(),
         )
-        (root / "backend").write_text(
-            json.dumps(dict(type="registry", registry=backend))
+        state["direct"] = json.dumps(dict(type="registry", registry=backend))
+        backend["proxy"] = dict(
+            url=proxy, use_http=True, check_interval=60, fallback=True
         )
+        state["proxied"] = json.dumps(dict(type="registry", registry=backend))
         for version in ("5", "6"):
             blobs = state["blobs"] = root / version
             blobs.mkdir()
@@ -437,8 +412,7 @@ def run(args, root):
                     served=set(),
                     df=502,
                     local="ok",
-                    old="ok",
-                    origin="ok" if version == "6" else 404,
+                    origin="ok",
                 )
                 with tempfile.TemporaryDirectory(dir=root) as temp:
                     with mount(
@@ -458,9 +432,9 @@ def run(args, root):
                         ("origin", child_id),
                     }
                 else:
-                    assert {c[0] for c in state["calls"]} == {"df", "local", "old"}
+                    assert {c[0] for c in state["calls"]} == {"df", "local", "origin"}
                     assert state["served"] == {
-                        ("old", parent.name),
+                        ("origin", parent.name),
                         ("local", child_id),
                     }
                 assert not state["violation"]

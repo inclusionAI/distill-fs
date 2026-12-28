@@ -25,7 +25,6 @@ lazy_static = "1.5.0"
 libc = "0.2"
 num-traits = "0.2.19"
 rand = "0.8.5"
-reqwest = { version = "0.12.28", features = ["blocking", "native-tls"] }
 redis = { version = "0.27", features = ["tokio-comp"] }
 nydus-api = { git = "https://github.com/dragonflyoss/nydus.git", rev = "5a9d42d8b5cae5052b678ce324d79098f8ae19c1" }
 nydus-rafs = { git = "https://github.com/dragonflyoss/nydus.git", rev = "5a9d42d8b5cae5052b678ce324d79098f8ae19c1" }

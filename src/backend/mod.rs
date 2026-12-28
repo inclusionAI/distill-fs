@@ -27,7 +27,6 @@ pub mod dedup;
 pub mod general;
 pub mod indexdb;
 pub mod peer;
-pub(crate) mod sources;
 
 pub const CHUNK_SIZE: usize = 4 * 1024 * 1024_usize;
 const WRITE_TXN_SLOW_THRESHOLD: Duration = Duration::from_secs(1);

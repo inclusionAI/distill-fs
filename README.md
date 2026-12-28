@@ -225,50 +225,31 @@ cargo run --bin distill_fs -- mount \
   --mountpoint /mnt/nydus
 ```
 
-#### Optional registry sources
+### Optional RAFS v5 registry
 
-For a RAFS v5 mount with a registry backend, `SANDBOXD_PULL_CONFIG` may
-point to the same read-only JSON file used by sandboxd. Each mount reads
-the file once. Keep the original registry host, repository, credentials and
-proxy settings in `--cfg`.
+For v5 registry mounts, point `SANDBOXD_PULL_CONFIG` at a trusted JSON file
+mapping exact source repositories to a single read-only HTTPS registry:
 
 ```json
-{
-  "repositories": ["origin.example/team/image"],
-  "mirrors": {"origin.example": "https://cache.example"},
-  "routes": {"origin.example/team/image": ["https://current.example", "https://previous.example"]},
-  "ca": "/etc/pull/ca",
-  "cert": "/etc/pull/cert",
-  "key": "/etc/pull/key"
-}
+{"origin.example/team/image": "local.example:8443"}
 ```
 
-Use an explicit repository name without a tag or digest, HTTPS origins
-without a trailing slash, a PEM CA bundle, a PEM certificate and a PKCS#8
-private key. Supply just the current owner during normal operation. Add the
-previous owner as the second route during a topology transition. Unconfigured
-repositories, unreadable files, invalid credentials at load time and malformed
-routes leave the original reader in place.
+The native Nydus registry backend tries the configured Dragonfly proxy (if
+present), the additional registry, then the original registry for each blob
+size and range. The extra endpoint must serve the same repository and
+digests, support HEAD and byte ranges, and have a trusted certificate. It
+receives no origin credentials. It is responsible for validating upstream
+responses. A short read on an optional source falls through. An error from
+the last source remains an error.
 
-For blob sizes and byte ranges the reader tries the mirror, each distinct owner
-in order and finally the original Nydus registry reader. Only the original
-reader uses registry credentials, redirects and the configured registry proxy.
-Optional endpoints use mutual TLS, receive the original Host header and must
-return Docker-Content-Digest and Content-Length. GET also requires a matching
-206 Content-Range. A miss or invalid response advances to the next source.
-One failed mirror request or three consecutive owner errors pause that source
-for five seconds. A 404 counts as a miss. When every source fails, the read
-reports an error.
+Missing configuration, unmatched repositories and v6 use the existing
+backend. Restart the mount to change routes. Keep the original registry
+reachable and retain unpublished blobs until synchronization completes.
 
-RAFS v6 always uses its original backend, file cache and chunk validation.
-It ignores this file, including when the repository is listed.
+On an isolated Linux host with FUSE, OpenSSL and nydus-image 2.4, run:
 
-On a dedicated Linux host with FUSE privileges, Python 3.10+, OpenSSL and
-nydus-image v2.4.0, exercise the source order and failures with local endpoints.
-
-```bash
-cargo build --locked --bin distill_fs
-python3 tests/pull_sources.py --binary target/debug/distill_fs --nydus-image "$DISTILL_FS_NYDUS_IMAGE"
+```sh
+python3 tests/pull_sources.py --binary target/release/distill_fs --nydus-image nydus-image
 ```
 
 ## Enabling Dedup
