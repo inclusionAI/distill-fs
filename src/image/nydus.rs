@@ -218,12 +218,19 @@ impl NydusImage {
         let backend = GeneralBackend::load_config(backend_cfg)?;
         let mut config = ConfigV2::default();
         config.internal.blob_accessible.store(true, Relaxed);
-        config.backend = Some(backend.clone());
+        config.backend = Some(backend.v2().clone());
         let t = std::time::Instant::now();
         let (sb, _reader) = RafsSuper::load_from_file(bootstrap, Arc::new(config.clone()), false)?;
         info!("RafsSuper::load_from_file took {:?}", t.elapsed());
         let chunk_db = dedup_db.as_ref().map(|(db, _)| db.clone());
         let reader = if sb.meta.is_v6() {
+            if backend.uses_dragonfly() {
+                return Err(io::Error::new(
+                    ErrorKind::Unsupported,
+                    "registry dragonfly backend is only supported for RAFS v5 images",
+                )
+                .into());
+            }
             #[cfg(target_os = "linux")]
             {
                 NydusReader::V6(v6::V6Reader::new(
@@ -379,13 +386,16 @@ impl V5Reader {
             return Ok(reader.clone());
         }
 
-        let reader = self.backend.get_reader(&blob_id).inspect_err(|e| {
-            error!(
-                blob_id = blob_id,
-                err = debug(e),
-                "Failed to get blob reader."
-            );
-        })?;
+        let reader = self
+            .backend
+            .get_reader_with_size(&blob_id, blob.compressed_size())
+            .inspect_err(|e| {
+                error!(
+                    blob_id = blob_id,
+                    err = debug(e),
+                    "Failed to get blob reader."
+                );
+            })?;
         let reader: Arc<dyn Backend> = if let Some(dir) = &self.cache_dir {
             let cache_file = format!("{dir}/{blob_id}");
             Arc::new(Cache::new(reader, &cache_file).map_err(new_std_io_error)?)

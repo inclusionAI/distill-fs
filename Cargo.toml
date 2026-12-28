@@ -2,7 +2,7 @@
 name = "distill_fs"
 version = "0.1.8"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "Apache-2.0"
 description = "A read-only FUSE filesystem with lazy loading and chunk deduplication"
 repository = "https://github.com/akernel-dev/distill-fs"
@@ -27,6 +27,7 @@ num-traits = "0.2.19"
 rand = "0.8.5"
 redis = { version = "0.27", features = ["tokio-comp"] }
 nydus-api = { git = "https://github.com/dragonflyoss/nydus.git", rev = "5a9d42d8b5cae5052b678ce324d79098f8ae19c1" }
+nydus-config = { git = "https://github.com/dragonflyoss/nydus.git", rev = "eac7df67f4a9f1b651b2b68fae034074491d83f5", features = ["dragonfly"] }
 nydus-rafs = { git = "https://github.com/dragonflyoss/nydus.git", rev = "5a9d42d8b5cae5052b678ce324d79098f8ae19c1" }
 nydus-storage = { git = "https://github.com/dragonflyoss/nydus.git", rev = "5a9d42d8b5cae5052b678ce324d79098f8ae19c1", features = ["backend-localfs", "backend-oss", "backend-registry", "backend-http-proxy", "backend-s3"] }
 nydus-utils = { git = "https://github.com/dragonflyoss/nydus.git", rev = "5a9d42d8b5cae5052b678ce324d79098f8ae19c1" }
@@ -42,8 +43,12 @@ tracing = "0.1.41"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
 tracing-appender = "0.2"
 tokio = { version = "1.47", features = ["rt-multi-thread", "net", "time", "sync", "io-util"] }
+url = "2"
+validator = "0.20"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+nydus-backend = { git = "https://github.com/dragonflyoss/nydus.git", rev = "eac7df67f4a9f1b651b2b68fae034074491d83f5", features = ["dragonfly"] }
+nydus-telemetry = { git = "https://github.com/dragonflyoss/nydus.git", rev = "eac7df67f4a9f1b651b2b68fae034074491d83f5" }
 rustix = { version = "1", features = ["event", "fs"] }
 
 [features]
