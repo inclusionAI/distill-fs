@@ -17,8 +17,6 @@ mod chunk;
 #[cfg(target_os = "linux")]
 mod readahead;
 #[cfg(target_os = "linux")]
-mod registry;
-#[cfg(target_os = "linux")]
 mod v6;
 
 use crate::backend::cache::Cache;

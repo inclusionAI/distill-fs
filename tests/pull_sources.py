@@ -274,6 +274,9 @@ def exercise(args, root, state, config, version, dedup, expected):
             ("loopback_proxy", json.dumps(config), "ok", "ok", "ok", "ok", ["origin"])
         )
     for name, cfg, mirror, local, old, origin, order in cases:
+        # The same optional endpoints must be completely ignored by native v6.
+        if version == "6":
+            origin, order = "ok", ["origin"]
         state.update(
             calls=[], violation=False, df=mirror, local=local, old=old, origin=origin
         )
@@ -284,14 +287,14 @@ def exercise(args, root, state, config, version, dedup, expected):
                 with file.open("rb", buffering=0) as f:
                     assert f.read(1)
                     if name == "late_failure":
-                        assert {c[0] for c in state["calls"]} == {"df"}
+                        assert {c[0] for c in state["calls"]} == {order[0]}
                         state["df"] = 502
                         mark = len(state["calls"])
                         f.seek(-4096, 2)
                         assert len(f.read(4096)) == 4096
                         late = state["calls"][mark:]
                         assert [c[0] for c in late if c[1] == "GET"][-1:] == [
-                            "local"
+                            order[-1]
                         ], late
                     f.seek(0)
                     actual = hashlib.sha256()
@@ -304,12 +307,20 @@ def exercise(args, root, state, config, version, dedup, expected):
         print(f"PASS v{version} dedup={dedup} {name} {'>'.join(sequence)}", flush=True)
 
     # A miss on all sources must surface as a failed read, never zero fill.
-    state.update(calls=[], violation=False, df="ok", local=404, old=404, origin=404)
+    # On v6 a healthy optional endpoint cannot mask a failed origin.
+    state.update(
+        calls=[],
+        violation=False,
+        df="ok",
+        local=404,
+        old=404,
+        origin="ok" if version == "6" else 404,
+    )
     with tempfile.TemporaryDirectory(dir=root) as temp:
         with mount(args.binary, root, Path(temp), json.dumps(config), dedup) as file:
             with file.open("rb", buffering=0) as f:
                 assert f.read(1)
-                state["df"] = 404
+                state["origin" if version == "6" else "df"] = 404
                 f.seek(-4096, 2)
                 try:
                     f.read(4096)
@@ -317,12 +328,8 @@ def exercise(args, root, state, config, version, dedup, expected):
                     pass
                 else:
                     raise AssertionError("read succeeded despite missing blob")
-    assert list(dict.fromkeys(c[0] for c in state["calls"])) == [
-        "df",
-        "local",
-        "old",
-        "origin",
-    ]
+    order = ["origin"] if version == "6" else ["df", "local", "old", "origin"]
+    assert list(dict.fromkeys(c[0] for c in state["calls"])) == order
     assert not state["violation"]
     print(f"PASS v{version} dedup={dedup} all_miss read_error", flush=True)
 
@@ -389,75 +396,76 @@ def run(args, root):
             )
             for dedup in [False, True] if version == "6" else [False]:
                 exercise(args, root, state, config, version, dedup, expected.digest())
-            if version == "6":
-                # Split layers across topology owners. Both must remain readable.
-                base = root / "base"
-                boot.rename(base)
-                (parent,) = blobs.iterdir()
-                child = root / "child"
-                child.mkdir()
-                payload = os.urandom(65536)
-                (child / "second").write_bytes(payload)
-                subprocess.run(
-                    [
-                        args.nydus_image,
-                        "create",
-                        "--fs-version",
-                        "6",
-                        "--digester",
-                        "sha256",
-                        "--features",
-                        "blob-toc",
-                        "--bootstrap",
-                        boot,
-                        "--blob-dir",
-                        blobs,
-                        "--parent-bootstrap",
-                        base,
-                        child,
-                    ],
-                    check=True,
-                    stdout=subprocess.DEVNULL,
+            # Split v5 layers across owners. Both v6 layers must use the origin.
+            base = root / "base"
+            boot.rename(base)
+            (parent,) = blobs.iterdir()
+            child = root / f"child-{version}"
+            child.mkdir()
+            payload = os.urandom(65536)
+            (child / "second").write_bytes(payload)
+            subprocess.run(
+                [
+                    args.nydus_image,
+                    "create",
+                    "--fs-version",
+                    version,
+                    "--digester",
+                    "sha256",
+                    *extra,
+                    "--bootstrap",
+                    boot,
+                    "--blob-dir",
+                    blobs,
+                    "--parent-bootstrap",
+                    base,
+                    child,
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+            # The builder also writes filecache and digest sidecars here.
+            ids = {
+                b.name for b in blobs.iterdir() if re.fullmatch("[0-9a-f]{64}", b.name)
+            }
+            (child_id,) = ids - {parent.name}
+            for dedup in [False, True] if version == "6" else [False]:
+                state.update(
+                    calls=[],
+                    violation=False,
+                    parent=parent.name,
+                    served=set(),
+                    df=502,
+                    local="ok",
+                    old="ok",
+                    origin="ok" if version == "6" else 404,
                 )
-                # The builder also writes filecache and digest sidecars here.
-                ids = {
-                    b.name
-                    for b in blobs.iterdir()
-                    if re.fullmatch("[0-9a-f]{64}", b.name)
-                }
-                (child_id,) = ids - {parent.name}
-                for dedup in [False, True]:
-                    state.update(
-                        calls=[],
-                        violation=False,
-                        parent=parent.name,
-                        served=set(),
-                        df=502,
-                        local="ok",
-                        old="ok",
-                        origin=404,
-                    )
-                    with tempfile.TemporaryDirectory(dir=root) as temp:
-                        with mount(
-                            args.binary, root, Path(temp), json.dumps(config), dedup
-                        ) as file:
-                            with file.with_name("second").open("rb") as second:
-                                assert second.read(65537) == payload
-                            actual = hashlib.sha256()
-                            with file.open("rb") as f:
-                                while chunk := f.read(MIB):
-                                    actual.update(chunk)
-                            assert actual.digest() == expected.digest()
+                with tempfile.TemporaryDirectory(dir=root) as temp:
+                    with mount(
+                        args.binary, root, Path(temp), json.dumps(config), dedup
+                    ) as file:
+                        with file.with_name("second").open("rb") as second:
+                            assert second.read(65537) == payload
+                        actual = hashlib.sha256()
+                        with file.open("rb") as f:
+                            while chunk := f.read(MIB):
+                                actual.update(chunk)
+                        assert actual.digest() == expected.digest()
+                if version == "6":
+                    assert {c[0] for c in state["calls"]} == {"origin"}
+                    assert state["served"] == {
+                        ("origin", parent.name),
+                        ("origin", child_id),
+                    }
+                else:
                     assert {c[0] for c in state["calls"]} == {"df", "local", "old"}
                     assert state["served"] == {
                         ("old", parent.name),
                         ("local", child_id),
                     }
-                    assert not state["violation"]
-                    print(
-                        f"PASS v6 dedup={dedup} split_layers current+previous",
-                        flush=True,
-                    )
+                assert not state["violation"]
+                print(f"PASS v{version} dedup={dedup} split_layers", flush=True)
+            del state["parent"]
             boot.unlink()
 
 

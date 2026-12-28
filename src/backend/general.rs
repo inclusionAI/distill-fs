@@ -27,15 +27,24 @@ pub struct BackendReader {
     name: String,
     size: u64,
     reader: Arc<dyn BlobReader>,
+    sources: Option<Arc<Sources>>,
 }
 
 impl BackendReader {
-    fn new(name: &str, reader: Arc<dyn BlobReader>) -> io::Result<Self> {
-        let size = reader.blob_size().map_err(new_std_io_error)?;
+    fn new(
+        name: &str,
+        reader: Arc<dyn BlobReader>,
+        sources: Option<Arc<Sources>>,
+    ) -> io::Result<Self> {
+        let size = match sources.as_ref().and_then(|s| s.size(name)) {
+            Some(size) => size,
+            None => reader.blob_size().map_err(new_std_io_error)?,
+        };
         Ok(Self {
             name: name.to_string(),
             size,
             reader,
+            sources,
         })
     }
 }
@@ -52,6 +61,13 @@ impl Backend for BackendReader {
     }
 
     fn fetch(&self, off: usize, data: &mut [u8]) -> io::Result<usize> {
+        if let Some(n) = self
+            .sources
+            .as_ref()
+            .and_then(|s| s.read(&self.name, off as u64, data))
+        {
+            return Ok(n);
+        }
         self.reader.read(data, off as u64).map_err(new_std_io_error)
     }
 }
@@ -101,11 +117,7 @@ impl GeneralBackend {
 
     pub fn get_reader(&self, object: &str) -> io::Result<BackendReader> {
         let reader = self.backend.get_reader(object).map_err(new_std_io_error)?;
-        let reader = match &self.sources {
-            Some(sources) => sources.reader(object, reader),
-            None => reader,
-        };
-        BackendReader::new(object, reader)
+        BackendReader::new(object, reader, self.sources.clone())
     }
 
     pub fn backend_config(&self) -> &BackendConfigV2 {

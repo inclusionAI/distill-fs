@@ -2,10 +2,8 @@
 //! Optional read-through for committed blobs. Never share registry credentials
 //! or redirect signed URLs with the mirror.
 use nydus_api::BackendConfigV2;
-use nydus_storage::backend::{BackendResult, BlobReader};
-use nydus_utils::metrics::BackendMetrics;
 use reqwest::{
-    blocking::{Client, RequestBuilder},
+    blocking::{Client, Response},
     Certificate, Identity, Method, StatusCode, Url,
 };
 use std::{
@@ -48,51 +46,15 @@ impl Circuit {
         }
     }
 }
-pub(crate) struct Sources(Vec<Source>);
-
-// Try the same ordered sources for size and every range. Retain the original
-// registry reader for token refresh, redirects, proxy policy and final errors.
-struct OrderedReader {
-    sources: Arc<Sources>,
-    id: String,
-    origin: Arc<dyn BlobReader>,
-}
-
-impl BlobReader for OrderedReader {
-    fn blob_size(&self) -> BackendResult<u64> {
-        if let Some(size) = self.sources.probe(|s, miss| s.size(&self.id, miss)) {
-            return Ok(size);
-        }
-        self.origin.blob_size()
-    }
-
-    fn try_read(&self, buf: &mut [u8], offset: u64) -> BackendResult<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if let Some(n) = self
-            .sources
-            .probe(|s, miss| s.read(&self.id, offset, buf, miss))
-        {
-            return Ok(n);
-        }
-        self.origin.try_read(buf, offset)
-    }
-
-    fn metrics(&self) -> &BackendMetrics {
-        self.origin.metrics()
-    }
-    fn retry_limit(&self) -> u8 {
-        self.origin.retry_limit()
-    }
+pub(crate) struct Sources {
+    client: Client,
+    host: String,
+    endpoints: Vec<Source>,
 }
 
 struct Source {
-    mirror: bool,
-    circuit: Mutex<Circuit>,
-    client: Client,
     base: String,
-    host: String,
+    circuit: Mutex<Circuit>,
 }
 
 // Match sandboxd's single mirror followed by the current and optional prior
@@ -125,18 +87,6 @@ fn ordered_urls<'a>(cfg: &'a serde_json::Value, host: &str, repo: &str) -> Optio
 }
 
 impl Sources {
-    pub(crate) fn reader(
-        self: &Arc<Self>,
-        id: &str,
-        origin: Arc<dyn BlobReader>,
-    ) -> Arc<dyn BlobReader> {
-        Arc::new(OrderedReader {
-            sources: self.clone(),
-            id: id.to_owned(),
-            origin,
-        })
-    }
-
     pub(crate) fn from_config(backend: &BackendConfigV2) -> Option<Arc<Self>> {
         if backend.backend_type != "registry" {
             return None;
@@ -167,7 +117,7 @@ impl Sources {
             .build()
             .ok()?;
         let mut sources = Vec::with_capacity(routes.len());
-        for (index, entry) in routes.into_iter().enumerate() {
+        for entry in routes {
             let url = Url::parse(entry).ok()?;
             if entry
                 .strip_prefix("https://")?
@@ -180,88 +130,93 @@ impl Sources {
             }
 
             sources.push(Source {
-                mirror: index == 0,
-                client: client.clone(),
                 circuit: Mutex::default(),
-                host: host.into(),
                 base: format!("{url}v2/{repo}/blobs/sha256:"),
             });
         }
-        Some(Arc::new(Self(sources)))
+        Some(Arc::new(Self {
+            client,
+            host: host.into(),
+            endpoints: sources,
+        }))
     }
-    fn probe<T>(&self, mut f: impl FnMut(&Source, &mut bool) -> Option<T>) -> Option<T> {
-        for src in &self.0 {
+
+    // Keep the original BlobReader responsible for origin auth, redirects,
+    // retries and final errors. A partial response is never a successful read.
+    fn fetch<T>(
+        &self,
+        id: &str,
+        range: Option<String>,
+        mut accept: impl FnMut(Response) -> Option<T>,
+    ) -> Option<T> {
+        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let (method, expected, timeout) = if range.is_some() {
+            (Method::GET, StatusCode::PARTIAL_CONTENT, 1500)
+        } else {
+            (Method::HEAD, StatusCode::OK, 500)
+        };
+        let digest = format!("sha256:{id}");
+        for (i, src) in self.endpoints.iter().enumerate() {
             if !src.circuit.lock().ok()?.allow() {
                 continue;
             }
-            let mut miss = false;
-            let value = f(src, &mut miss);
+            let mirror = i == 0;
+            let mut req = self
+                .client
+                .request(method.clone(), format!("{}{id}", src.base))
+                .timeout(Duration::from_millis(if mirror { timeout } else { 3000 }))
+                .header("Host", &self.host);
+            if let Some(span) = &range {
+                req = req.header("Range", span);
+            }
+            let response = req.send().ok();
+            let miss = response
+                .as_ref()
+                .is_some_and(|r| r.status() == StatusCode::NOT_FOUND);
+            let value = response
+                .filter(|r| {
+                    r.status() == expected
+                        && r.headers()
+                            .get("docker-content-digest")
+                            .is_some_and(|h| h == digest.as_str())
+                })
+                .and_then(&mut accept);
             src.circuit
                 .lock()
                 .ok()?
-                .finish(value.is_some() || miss, src.mirror);
+                .finish(value.is_some() || miss, mirror);
             if value.is_some() {
                 return value;
             }
         }
         None
     }
-}
-impl Source {
-    fn request(&self, method: Method, id: &str) -> Option<RequestBuilder> {
-        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let timeout = if !self.mirror {
-            Duration::from_secs(3)
-        } else if method == Method::HEAD {
-            Duration::from_millis(500)
-        } else {
-            Duration::from_millis(1500)
-        };
-        Some(
-            self.client
-                .request(method, format!("{}{id}", self.base))
-                .timeout(timeout)
-                .header("Host", &self.host),
-        )
+
+    pub(super) fn size(&self, id: &str) -> Option<u64> {
+        self.fetch(id, None, |r| {
+            r.headers()
+                .get("content-length")?
+                .to_str()
+                .ok()?
+                .parse()
+                .ok()
+        })
     }
-    fn size(&self, id: &str, miss: &mut bool) -> Option<u64> {
-        let r = self.request(Method::HEAD, id)?.send().ok()?;
-        *miss = r.status() == StatusCode::NOT_FOUND;
-        if r.status() != StatusCode::OK
-            || r.headers().get("docker-content-digest")? != format!("sha256:{id}").as_str()
-        {
-            return None;
-        }
-        r.headers()
-            .get("content-length")?
-            .to_str()
-            .ok()?
-            .parse()
-            .ok()
-    }
-    fn read(&self, id: &str, offset: u64, buf: &mut [u8], miss: &mut bool) -> Option<usize> {
+
+    pub(super) fn read(&self, id: &str, offset: u64, buf: &mut [u8]) -> Option<usize> {
         let end = offset.checked_add(buf.len().checked_sub(1)? as u64)?;
-        let mut r = self
-            .request(Method::GET, id)?
-            .header("Range", format!("bytes={offset}-{end}"))
-            .send()
-            .ok()?;
-        *miss = r.status() == StatusCode::NOT_FOUND;
-        if r.status() != StatusCode::PARTIAL_CONTENT
-            || r.headers().get("docker-content-digest")? != format!("sha256:{id}").as_str()
-        {
-            return None;
-        }
-        let n = valid_range(
-            r.headers().get("content-range")?.to_str().ok()?,
-            offset,
-            end,
-            r.content_length()?,
-        )?;
-        r.read_exact(&mut buf[..n]).ok()?;
-        Some(n)
+        self.fetch(id, Some(format!("bytes={offset}-{end}")), |mut r| {
+            let n = valid_range(
+                r.headers().get("content-range")?.to_str().ok()?,
+                offset,
+                end,
+                r.content_length()?,
+            )?;
+            r.read_exact(&mut buf[..n]).ok()?;
+            Some(n)
+        })
     }
 }
 

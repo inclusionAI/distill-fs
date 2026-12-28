@@ -45,9 +45,6 @@ tracing-appender = "0.2"
 tokio = { version = "1.47", features = ["rt-multi-thread", "net", "time", "sync", "io-util"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-http-body-util = "0.1"
-hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio", "client-proxy-system"] }
 rustix = { version = "1", features = ["event", "fs"] }
 
 [features]

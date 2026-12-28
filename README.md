@@ -227,7 +227,7 @@ cargo run --bin distill_fs -- mount \
 
 #### Optional registry sources
 
-For a Nydus mount with a registry backend, `SANDBOXD_PULL_CONFIG` may
+For a RAFS v5 mount with a registry backend, `SANDBOXD_PULL_CONFIG` may
 point to the same read-only JSON file used by sandboxd. Each mount reads
 the file once. Keep the original registry host, repository, credentials and
 proxy settings in `--cfg`.
@@ -260,12 +260,8 @@ One failed mirror request or three consecutive owner errors pause that source
 for five seconds. A 404 counts as a miss. When every source fails, the read
 reports an error.
 
-RAFS v5 wraps the registry reader directly. Native v6 retains Nydus filecache
-and chunk validation via its HTTP backend. A mount with optional sources opens
-one ephemeral listener on 127.0.0.1 in the same process. It accepts HEAD and
-ranged GET for that mount's blob IDs under a random path. When using an
-environment HTTP proxy, exclude 127.0.0.1 via NO_PROXY. If the listener cannot
-start or the system would proxy loopback traffic, v6 keeps the original backend.
+RAFS v6 always uses its original backend, file cache and chunk validation.
+It ignores this file, including when the repository is listed.
 
 On a dedicated Linux host with FUSE privileges, Python 3.10+, OpenSSL and
 nydus-image v2.4.0, exercise the source order and failures with local endpoints.
