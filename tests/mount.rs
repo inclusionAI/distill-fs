@@ -14,6 +14,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -1420,4 +1421,444 @@ fn v6_native_reader_recovers_from_damaged_filecache() {
         .write_all_at(b"X", 0)
         .unwrap();
     read();
+}
+
+struct MockRegistry {
+    addr: std::net::SocketAddr,
+    requests: Arc<std::sync::Mutex<Vec<(String, u64, u64)>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockRegistry {
+    fn start(blobs: HashMap<String, Arc<std::sync::Mutex<Vec<u8>>>>) -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let req_log = Arc::clone(&requests);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                        let mut range_hdr = None;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0
+                                || line == "\r\n"
+                                || line == "\n"
+                            {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("range") {
+                                    range_hdr = Some(v.trim().to_string());
+                                }
+                            }
+                        }
+                        let Some(blob_hex) = path.strip_prefix("/v2/test/v6/blobs/sha256:") else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            continue;
+                        };
+                        let Some(blob) = blobs.get(blob_hex) else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            continue;
+                        };
+                        let payload = blob.lock().unwrap().clone();
+                        let (start, end) = range_hdr
+                            .as_deref()
+                            .and_then(|v| v.strip_prefix("bytes="))
+                            .and_then(|v| v.split_once('-'))
+                            .map(|(s, e)| (s.parse::<u64>().unwrap(), e.parse::<u64>().unwrap()))
+                            .unwrap();
+                        req_log
+                            .lock()
+                            .unwrap()
+                            .push((blob_hex.to_string(), start, end));
+                        let slice = &payload[start as usize..=end as usize];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len(),
+                            slice.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(slice);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            addr,
+            requests,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn take_requests(&self) -> Vec<(String, u64, u64)> {
+        std::mem::take(&mut *self.requests.lock().unwrap())
+    }
+}
+
+impl Drop for MockRegistry {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn read_named_file(
+    image: &NydusImage,
+    name: &std::ffi::CStr,
+    offset: u64,
+    len: u32,
+) -> io::Result<Vec<u8>> {
+    let ctx = Context::new();
+    let entry = image.lookup(&ctx, fuse_backend_rs::abi::fuse_abi::ROOT_ID, name)?;
+    let mut writer = VecWriter {
+        data: Vec::new(),
+        limit: usize::MAX,
+        ..Default::default()
+    };
+    let n = image.read(&ctx, entry.inode, 0, &mut writer, len, offset, None, 0)?;
+    assert_eq!(n, writer.data.len());
+    Ok(writer.data)
+}
+
+fn write_dragonfly_registry_cfg(
+    path: &Path,
+    registry_addr: std::net::SocketAddr,
+    runtime_dir: &Path,
+) {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let scheduler_addr = closed.local_addr().unwrap();
+    drop(closed);
+    fs::write(
+        path,
+        serde_json::json!({
+            "type": "registry",
+            "registry": {
+                "scheme": "http",
+                "host": registry_addr.to_string(),
+                "repo": "test/v6",
+                "runtime_dir": runtime_dir,
+                "dragonfly": {
+                    "scheduler_endpoint": format!("http://{scheduler_addr}"),
+                    "request_timeout": "2s",
+                    "request_read_timeout": "200ms",
+                    "max_retries": 0
+                },
+                "fallback": {
+                    "request_timeout": "5s",
+                    "request_read_timeout": "2s",
+                    "max_retries": 0,
+                    "rate_limit": 200
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn pseudo_random_bytes(len: usize, mut seed: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        out.push((seed >> 33) as u8);
+    }
+    out
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
+fn v6_general_matches_native_across_4mib_batch_and_traces_requests() {
+    use distill_fs::backend::CHUNK_SIZE;
+
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let artifacts = root.path().join("artifacts");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&artifacts).unwrap();
+
+    // Place ~4 MiB minus 16 KiB of incompressible data ahead of two batched
+    // files so the compressed batch straddles the 4 MiB ReadAhead boundary.
+    let pad_len = CHUNK_SIZE - (16 << 10);
+    let pad = pseudo_random_bytes(pad_len, 1);
+    let batch_a = pseudo_random_bytes(24 << 10, 2);
+    let batch_b = pseudo_random_bytes(24 << 10, 3);
+    fs::write(source.join("00_pad.bin"), &pad).unwrap();
+    fs::write(source.join("zz_batch_a.bin"), &batch_a).unwrap();
+    fs::write(source.join("zz_batch_b.bin"), &batch_b).unwrap();
+
+    let boot = artifacts.join("bootstrap");
+    let output_json = root.path().join("build.json");
+    let status = Command::new(&tool)
+        .args([
+            "create",
+            "--fs-version",
+            "6",
+            "--features",
+            "blob-toc",
+            "--compressor",
+            "zstd",
+            "--digester",
+            "blake3",
+            "--chunk-size",
+            "0x100000",
+            "--batch-size",
+            "0x10000",
+            "--bootstrap",
+            boot.to_str().unwrap(),
+            "--blob-dir",
+            artifacts.to_str().unwrap(),
+            "--output-json",
+            output_json.to_str().unwrap(),
+            source.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "nydus-image create failed");
+
+    let blob_id = fixture_blobs(&root)[0].clone();
+    let blob_bytes = fs::read(artifacts.join(&blob_id)).unwrap();
+    let blob_size = blob_bytes.len() as u64;
+    assert!(
+        blob_size > CHUNK_SIZE as u64,
+        "blob size {blob_size} must exceed 4 MiB"
+    );
+
+    let local_cfg = root.path().join("localfs.json");
+    fs::write(
+        &local_cfg,
+        serde_json::json!({"type": "localfs", "localfs": {"dir": artifacts}}).to_string(),
+    )
+    .unwrap();
+
+    let shared_blob = Arc::new(std::sync::Mutex::new(blob_bytes.clone()));
+    let mut blob_map = HashMap::new();
+    blob_map.insert(blob_id.clone(), Arc::clone(&shared_blob));
+    let registry = MockRegistry::start(blob_map);
+    let runtime_dir = tempfile::tempdir_in(&root).unwrap();
+    let df_cfg = root.path().join("dragonfly.json");
+    write_dragonfly_registry_cfg(&df_cfg, registry.addr, runtime_dir.path());
+
+    // Reference native v6 reader.
+    let native = NydusImage::new(&boot, &local_cfg, "", None, None).unwrap();
+    assert_eq!(
+        read_named_file(&native, c"zz_batch_b.bin", 0, batch_b.len() as u32).unwrap(),
+        batch_b
+    );
+    assert_eq!(
+        read_named_file(&native, c"zz_batch_a.bin", 0, batch_a.len() as u32).unwrap(),
+        batch_a
+    );
+    assert_eq!(
+        read_named_file(&native, c"00_pad.bin", 0, 4096).unwrap(),
+        &pad[..4096]
+    );
+
+    // Cold-cache GeneralV6Reader via Dragonfly SDK backend + ChunkDB enabled.
+    let chunks = tempfile::tempdir_in(&root).unwrap();
+    let index = tempfile::tempdir_in(&root).unwrap();
+    let db = Arc::new(ChunkDB::new(chunks.path()).unwrap());
+    let idx = Arc::new(IndexDB::open(index.path()).unwrap());
+    let general = NydusImage::new(&boot, &df_cfg, "", Some((db.clone(), idx)), None).unwrap();
+    assert_eq!(
+        read_named_file(&general, c"zz_batch_b.bin", 0, batch_b.len() as u32).unwrap(),
+        batch_b
+    );
+
+    let reqs = registry.take_requests();
+    assert!(
+        reqs.iter().all(|(id, _, _)| id == &blob_id),
+        "unexpected blob requests: {reqs:?}"
+    );
+    // Exact-range metadata fetches (blob.meta, ToC, digest table) are smaller
+    // than 4 MiB and do not start at offset 0.
+    let meta_reqs: Vec<_> = reqs
+        .iter()
+        .filter(|(_, start, end)| {
+            let len = end - start + 1;
+            len < CHUNK_SIZE as u64 && *end < blob_size && (*start % CHUNK_SIZE as u64 != 0)
+        })
+        .collect();
+    assert!(
+        meta_reqs.len() >= 3,
+        "expected blob.meta, toc, and digest metadata fetches via GeneralBackend, got {reqs:?}"
+    );
+    // The batch straddles 4 MiB, so ReadAhead must issue aligned 4 MiB reads
+    // covering both block 0 and block 1 through GeneralBackend.
+    let block_size = CHUNK_SIZE as u64;
+    assert!(
+        reqs.iter().any(|(_, s, e)| *s == 0 && *e == block_size - 1),
+        "expected 4 MiB block-0 payload fetch via GeneralBackend, got {reqs:?}"
+    );
+    assert!(
+        reqs.iter()
+            .any(|(_, s, e)| *s == block_size && *e == (blob_size - 1).min(2 * block_size - 1)),
+        "expected 4 MiB block-1 payload fetch via GeneralBackend, got {reqs:?}"
+    );
+
+    // Reading the sibling chunk in the same batch reuses the cached ReadAhead
+    // blocks without issuing another backend request.
+    assert_eq!(
+        read_named_file(&general, c"zz_batch_a.bin", 128, 4096).unwrap(),
+        &batch_a[128..128 + 4096]
+    );
+    assert!(
+        registry.take_requests().is_empty(),
+        "sibling batched chunk should hit in-memory ReadAhead blocks"
+    );
+    assert_eq!(
+        read_named_file(&general, c"00_pad.bin", 0, 4096).unwrap(),
+        &pad[..4096]
+    );
+    assert!(
+        registry.take_requests().is_empty(),
+        "pad prefix in block 0 should hit in-memory ReadAhead block"
+    );
+    drop(general);
+
+    // Only requested logical chunks enter ChunkDB; untouched chunks fetched
+    // into ReadAhead (e.g. second 1 MiB chunk of 00_pad.bin) stay out of ChunkDB.
+    assert!(db
+        .has_chunk(&CheckSum::from_data(&batch_b, CheckSumMethod::Blake3))
+        .unwrap());
+    assert!(db
+        .has_chunk(&CheckSum::from_data(&batch_a, CheckSumMethod::Blake3))
+        .unwrap());
+    assert!(!db
+        .has_chunk(&CheckSum::from_data(
+            &pad[1 << 20..2 << 20],
+            CheckSumMethod::Blake3
+        ))
+        .unwrap());
+
+    // Cold-cache GeneralV6Reader with ChunkDB disabled validates against the
+    // authenticated digest table and detects origin corruption.
+    let no_db = NydusImage::new(&boot, &df_cfg, "", None, None).unwrap();
+    assert_eq!(
+        read_named_file(&no_db, c"zz_batch_b.bin", 0, batch_b.len() as u32).unwrap(),
+        batch_b
+    );
+    assert!(!registry.take_requests().is_empty());
+    drop(no_db);
+
+    // Flip a payload byte in the first uncompressed/compressed block; a cold
+    // ChunkDB-disabled mount must reject the damaged chunk on digest mismatch.
+    shared_blob.lock().unwrap()[0] ^= 0xff;
+    let damaged = NydusImage::new(&boot, &df_cfg, "", None, None).unwrap();
+    let err = read_named_file(&damaged, c"00_pad.bin", 0, 4096).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    // Restore blob for clean teardown.
+    *shared_blob.lock().unwrap() = blob_bytes;
+}
+
+#[test]
+#[ignore = "requires nydus-image v2.4.0"]
+fn v6_general_reads_unauthenticated_and_multi_blob_without_backfill() {
+    let tool = std::env::var("DISTILL_FS_NYDUS_IMAGE").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir_in(&root).unwrap();
+    let child = tempfile::tempdir_in(&root).unwrap();
+    let a = vec![b'a'; 65536];
+    let b = vec![b'b'; 65536];
+    let expected = [&a[..], &b, &a].concat();
+    let mut options = vec![
+        "--fs-version",
+        "6",
+        "--chunk-size",
+        "0x10000",
+        "--compressor",
+        "zstd",
+    ];
+    let (base, _) = build_nydus_fixture(&tool, &parent, &a, &options);
+    options.extend(["--parent-bootstrap", base.to_str().unwrap()]);
+    let (boot, local_cfg) = build_nydus_fixture(&tool, &child, &expected, &options);
+
+    let parent_id = fixture_blobs(&parent)[0].clone();
+    let child_blobs = fixture_blobs(&child);
+    assert_eq!(child_blobs.len(), 2);
+    fs::copy(
+        base.parent().unwrap().join(&parent_id),
+        boot.parent().unwrap().join(&parent_id),
+    )
+    .unwrap();
+
+    let mut blob_map = HashMap::new();
+    for id in &child_blobs {
+        let bytes = fs::read(boot.parent().unwrap().join(id)).unwrap();
+        blob_map.insert(id.clone(), Arc::new(std::sync::Mutex::new(bytes)));
+    }
+    let registry = MockRegistry::start(blob_map);
+    let runtime_dir = tempfile::tempdir_in(&root).unwrap();
+    let df_cfg = root.path().join("dragonfly.json");
+    write_dragonfly_registry_cfg(&df_cfg, registry.addr, runtime_dir.path());
+
+    // Compare native vs GeneralV6Reader (both localfs and Dragonfly registry)
+    // with ChunkDB enabled and disabled on blobs lacking chunk digests.
+    let native = NydusImage::new(&boot, &local_cfg, "", None, None).unwrap();
+    let general_local = NydusImage::new_with_general_v6(&boot, &local_cfg, "", None, None).unwrap();
+    let chunks = tempfile::tempdir_in(&root).unwrap();
+    let index = tempfile::tempdir_in(&root).unwrap();
+    let db = Arc::new(ChunkDB::new(chunks.path()).unwrap());
+    let idx = Arc::new(IndexDB::open(index.path()).unwrap());
+    let general_df = NydusImage::new(&boot, &df_cfg, "", Some((db.clone(), idx)), None).unwrap();
+
+    for (offset, len) in [(0u64, 65536u32), (65530, 65550), (131070, 65540)] {
+        let want = read_range(&native, offset, len, usize::MAX).unwrap();
+        assert_eq!(
+            read_range(&general_local, offset, len, usize::MAX).unwrap(),
+            want
+        );
+        assert_eq!(
+            read_range(&general_df, offset, len, usize::MAX).unwrap(),
+            want
+        );
+    }
+    // Both parent and child blobs must have been fetched through GeneralBackend.
+    let reqs = registry.take_requests();
+    for id in &child_blobs {
+        assert!(
+            reqs.iter().any(|(req_id, _, _)| req_id == id),
+            "expected requests for blob {id}, got {reqs:?}"
+        );
+    }
+    drop(general_df);
+    // Unauthenticated blobs must never backfill into ChunkDB.
+    for chunk in expected.chunks(65536) {
+        assert!(!db
+            .has_chunk(&CheckSum::from_data(chunk, CheckSumMethod::Blake3))
+            .unwrap());
+    }
 }

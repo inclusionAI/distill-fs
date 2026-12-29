@@ -462,14 +462,14 @@ In practice this means:
 - the accepted fields depend on the backend type selected in that JSON
 - the available backend types depend on which `nydus-storage` features were
   compiled into this binary
-- for `type: "registry"` with RAFS v5 on Linux, the `registry` object also
-  accepts optional Nydus v3 `dragonfly` (with `scheduler_endpoint`,
+- for `type: "registry"` with RAFS v5 and v6 on Linux, the `registry` object
+  also accepts optional Nydus v3 `dragonfly` (with `scheduler_endpoint`,
   `request_timeout`, `request_read_timeout`, `max_retries`), `fallback`
   (`request_timeout`, `request_read_timeout`, `max_retries`, `rate_limit`),
   and `runtime_dir` (shared host directory for Dragonfly seed-peer discovery,
-  default `/run/nydus/`) fields to route blob `GET`s through the Dragonfly
-  client SDK with consistent hashing across seed peers; omitting `dragonfly`
-  keeps the legacy `nydus-storage` backend unchanged
+  default `/run/nydus/`) fields to route blob metadata and payload `GET`s
+  through the Dragonfly client SDK with consistent hashing across seed peers;
+  omitting `dragonfly` keeps the legacy `nydus-storage` backend unchanged
 
 ## Development
 

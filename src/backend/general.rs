@@ -19,10 +19,16 @@ use nydus_config::{
     default_runtime_dir, BackendConfig as V3BackendConfig, Config as V3Config, DragonflyConfig,
     FallbackConfig, HttpConfig as V3HttpConfig, RedactedString, RegistryConfig as V3RegistryConfig,
 };
+#[cfg(target_os = "linux")]
+use nydus_storage::backend::localfs::LocalFsError;
+#[cfg(target_os = "linux")]
+use nydus_storage::backend::{BackendError, BackendResult};
 use nydus_storage::backend::{BlobBackend, BlobReader};
 use nydus_storage::factory::BlobFactory;
 #[cfg(target_os = "linux")]
 use nydus_telemetry::metrics::Metrics as V3Metrics;
+#[cfg(target_os = "linux")]
+use nydus_utils::metrics::BackendMetrics;
 use serde_json::Value;
 use std::fmt::{Debug, Formatter};
 use std::fs::File;
@@ -95,8 +101,42 @@ impl BackendReader {
             inner: ReaderImpl::V3Dragonfly { blob_id, backend },
         })
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn into_blob_reader(self: Arc<Self>) -> Arc<dyn BlobReader> {
+        Arc::new(GeneralBlobReader {
+            reader: self,
+            metrics: BackendMetrics::default(),
+        })
+    }
 }
 
+#[cfg(target_os = "linux")]
+struct GeneralBlobReader {
+    reader: Arc<BackendReader>,
+    metrics: BackendMetrics,
+}
+
+#[cfg(target_os = "linux")]
+impl BlobReader for GeneralBlobReader {
+    fn blob_size(&self) -> BackendResult<u64> {
+        Ok(self.reader.size())
+    }
+
+    fn try_read(&self, buf: &mut [u8], offset: u64) -> BackendResult<usize> {
+        let off = usize::try_from(offset).map_err(|_| {
+            BackendError::LocalFs(LocalFsError::ReadBlob(format!(
+                "blob read offset {offset} exceeds usize"
+            )))
+        })?;
+        self.reader
+            .fetch(off, buf)
+            .map_err(|e| BackendError::LocalFs(LocalFsError::ReadBlob(e.to_string())))
+    }
+
+    fn metrics(&self) -> &BackendMetrics {
+        &self.metrics
+    }
+}
 impl Debug for BackendReader {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "backend_reader:{}({})", self.name, self.size)
@@ -119,16 +159,8 @@ impl Backend for BackendReader {
                 }
                 let to_read = (self.size - off).min(data.len() as u64) as usize;
                 let mut stream = backend.backend.get(blob_id, off, to_read)?;
-                let mut total = 0;
-                while total < to_read {
-                    match stream.read(&mut data[total..to_read]) {
-                        Ok(0) => break,
-                        Ok(n) => total += n,
-                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(e) => return Err(e),
-                    }
-                }
-                Ok(total)
+                stream.read_exact(&mut data[..to_read])?;
+                Ok(to_read)
             }
         }
     }
@@ -412,12 +444,16 @@ fn build_v3_dragonfly_config(raw: &Value, v2: &BackendConfigV2) -> io::Result<Op
         );
     }
 
+    if reg_obj.get("connect_timeout").is_some_and(|v| !v.is_null()) && v2_reg.connect_timeout > 0 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "registry.connect_timeout is not supported with registry.dragonfly; configure dragonfly.request_read_timeout and fallback.request_read_timeout instead",
+        ));
+    }
+
     let mut http = V3HttpConfig::default();
     if reg_obj.get("timeout").is_some_and(|v| !v.is_null()) && v2_reg.timeout > 0 {
         http.request_timeout = Duration::from_secs(u64::from(v2_reg.timeout));
-    }
-    if reg_obj.get("connect_timeout").is_some_and(|v| !v.is_null()) && v2_reg.connect_timeout > 0 {
-        http.request_read_timeout = Duration::from_secs(u64::from(v2_reg.connect_timeout));
     }
     if reg_obj.get("retry_limit").is_some_and(|v| !v.is_null()) {
         http.max_retries = u32::from(v2_reg.retry_limit);
@@ -546,7 +582,7 @@ mod tests {
                 "registry_token": "",
                 "skip_verify": true,
                 "timeout": 45,
-                "connect_timeout": 8,
+                "connect_timeout": 0,
                 "retry_limit": 2,
                 "runtime_dir": "/run/akernel/nydus",
                 "dragonfly": {
@@ -577,7 +613,7 @@ mod tests {
         assert!(reg.registry_token.is_none());
         assert!(reg.http.tls.skip_verify);
         assert_eq!(reg.http.request_timeout, Duration::from_secs(45));
-        assert_eq!(reg.http.request_read_timeout, Duration::from_secs(8));
+        assert_eq!(reg.http.request_read_timeout, Duration::from_secs(5));
         assert_eq!(reg.http.max_retries, 2);
         let df = reg.dragonfly.as_ref().unwrap();
         assert_eq!(df.request_timeout, Duration::from_secs(30));
@@ -683,6 +719,18 @@ mod tests {
                     "host": "registry.example.com",
                     "repo": "org/app",
                     "blob_redirected_host": "cdn.example.com",
+                    "dragonfly": {
+                        "scheduler_endpoint": "http://127.0.0.1:8002"
+                    }
+                }
+            }),
+            // legacy connect_timeout is rejected instead of remapped to request_read_timeout
+            json!({
+                "type": "registry",
+                "registry": {
+                    "host": "registry.example.com",
+                    "repo": "org/app",
+                    "connect_timeout": 8,
                     "dragonfly": {
                         "scheduler_endpoint": "http://127.0.0.1:8002"
                     }
@@ -897,7 +945,83 @@ mod tests {
         assert_eq!(reader.fetch(payload.len(), &mut tail).unwrap(), 0);
         assert_eq!(reader.fetch(0, &mut []).unwrap(), 0);
 
+        // Verify the BlobReader adapter shares exact-range reads.
+        let blob_reader = Arc::new(reader).into_blob_reader();
+        assert_eq!(blob_reader.blob_size().unwrap(), payload.len() as u64);
+        let mut exact = vec![0u8; 64];
+        assert_eq!(blob_reader.read_all(&mut exact, 512).unwrap(), 64);
+        assert_eq!(exact, payload[512..576]);
+
         stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dragonfly_backend_rejects_premature_eof() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let blob_hex = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let registry_addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            // Send a matching Content-Range without Content-Length and close
+            // after 40 bytes so the HTTP body terminates with a clean short EOF.
+            let body = [0xABu8; 40];
+            let header = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-127/1024\r\nConnection: close\r\n\r\n";
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&body).unwrap();
+        });
+
+        let closed_scheduler = TcpListener::bind("127.0.0.1:0").unwrap();
+        let scheduler_addr = closed_scheduler.local_addr().unwrap();
+        drop(closed_scheduler);
+
+        let runtime_dir = tempfile::tempdir().unwrap();
+        let loaded = GeneralBackend::parse_config_value(json!({
+            "type": "registry",
+            "registry": {
+                "scheme": "http",
+                "host": registry_addr.to_string(),
+                "repo": "test/repo",
+                "runtime_dir": runtime_dir.path(),
+                "dragonfly": {
+                    "scheduler_endpoint": format!("http://{scheduler_addr}"),
+                    "request_timeout": "2s",
+                    "request_read_timeout": "200ms",
+                    "max_retries": 0
+                },
+                "fallback": {
+                    "request_timeout": "5s",
+                    "request_read_timeout": "2s",
+                    "max_retries": 0,
+                    "rate_limit": 100
+                }
+            }
+        }))
+        .unwrap();
+
+        let backend = GeneralBackend::from_config(loaded).unwrap();
+        let reader = backend.get_reader_with_size(blob_hex, 1024).unwrap();
+        let mut buf = vec![0u8; 128];
+        let err = reader.fetch(0, &mut buf).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            ErrorKind::UnexpectedEof,
+            "unexpected error: {err}"
+        );
+
         server.join().unwrap();
     }
 }
