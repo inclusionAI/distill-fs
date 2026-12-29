@@ -212,29 +212,78 @@ impl NydusImage {
         dedup_db: Option<(Arc<ChunkDB>, Arc<IndexDB>)>,
         local_chunk_client: Option<Arc<LocalChunkClient>>,
     ) -> anyhow::Result<Self> {
+        Self::new_inner(
+            bootstrap,
+            backend_cfg,
+            cache_dir,
+            dedup_db,
+            local_chunk_client,
+            false,
+        )
+    }
+
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub fn new_with_general_v6<P: AsRef<Path>>(
+        bootstrap: P,
+        backend_cfg: P,
+        cache_dir: &str,
+        dedup_db: Option<(Arc<ChunkDB>, Arc<IndexDB>)>,
+        local_chunk_client: Option<Arc<LocalChunkClient>>,
+    ) -> anyhow::Result<Self> {
+        Self::new_inner(
+            bootstrap,
+            backend_cfg,
+            cache_dir,
+            dedup_db,
+            local_chunk_client,
+            true,
+        )
+    }
+
+    fn new_inner<P: AsRef<Path>>(
+        bootstrap: P,
+        backend_cfg: P,
+        cache_dir: &str,
+        dedup_db: Option<(Arc<ChunkDB>, Arc<IndexDB>)>,
+        local_chunk_client: Option<Arc<LocalChunkClient>>,
+        force_general_v6: bool,
+    ) -> anyhow::Result<Self> {
         if !backend_cfg.as_ref().is_file() {
             return Err(io::Error::new(ErrorKind::InvalidInput, "invalid backend cfg").into());
         }
         let backend = GeneralBackend::load_config(backend_cfg)?;
         let mut config = ConfigV2::default();
         config.internal.blob_accessible.store(true, Relaxed);
-        config.backend = Some(backend.clone());
+        config.backend = Some(backend.v2().clone());
         let t = std::time::Instant::now();
-        let (sb, _reader) = RafsSuper::load_from_file(bootstrap, Arc::new(config.clone()), false)?;
+        let (sb, _reader) =
+            RafsSuper::load_from_file(bootstrap.as_ref(), Arc::new(config.clone()), false)?;
         info!("RafsSuper::load_from_file took {:?}", t.elapsed());
         let chunk_db = dedup_db.as_ref().map(|(db, _)| db.clone());
         let reader = if sb.meta.is_v6() {
             #[cfg(target_os = "linux")]
             {
-                NydusReader::V6(v6::V6Reader::new(
-                    &sb,
-                    config,
-                    cache_dir,
-                    chunk_db.is_some(),
-                )?)
+                let v6 = if force_general_v6 || backend.uses_dragonfly() {
+                    v6::V6Reader::new_general(
+                        &sb,
+                        bootstrap.as_ref(),
+                        GeneralBackend::from_config(backend)?,
+                        cache_dir,
+                        chunk_db.is_some(),
+                    )?
+                } else {
+                    v6::V6Reader::new(&sb, config, cache_dir, chunk_db.is_some())?
+                };
+                NydusReader::V6(v6)
             }
             #[cfg(not(target_os = "linux"))]
-            return Err(io::Error::new(ErrorKind::Unsupported, "RAFS v6 requires Linux").into());
+            {
+                let _ = force_general_v6;
+                return Err(
+                    io::Error::new(ErrorKind::Unsupported, "RAFS v6 requires Linux").into(),
+                );
+            }
         } else {
             let blobs = sb
                 .superblock
@@ -379,13 +428,16 @@ impl V5Reader {
             return Ok(reader.clone());
         }
 
-        let reader = self.backend.get_reader(&blob_id).inspect_err(|e| {
-            error!(
-                blob_id = blob_id,
-                err = debug(e),
-                "Failed to get blob reader."
-            );
-        })?;
+        let reader = self
+            .backend
+            .get_reader_with_size(&blob_id, blob.compressed_size())
+            .inspect_err(|e| {
+                error!(
+                    blob_id = blob_id,
+                    err = debug(e),
+                    "Failed to get blob reader."
+                );
+            })?;
         let reader: Arc<dyn Backend> = if let Some(dir) = &self.cache_dir {
             let cache_file = format!("{dir}/{blob_id}");
             Arc::new(Cache::new(reader, &cache_file).map_err(new_std_io_error)?)
@@ -397,7 +449,11 @@ impl V5Reader {
     }
 
     #[cfg(target_os = "linux")]
-    fn read_blob_range(reader: &dyn Backend, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    pub(super) fn read_blob_range(
+        reader: &dyn Backend,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> io::Result<()> {
         let mut read = 0;
         while read < buf.len() {
             let n = reader.fetch((offset as usize) + read, &mut buf[read..])?;

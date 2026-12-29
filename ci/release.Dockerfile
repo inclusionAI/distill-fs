@@ -1,7 +1,7 @@
 # Build on musl so the C dependencies and Rust use the same libc.
-FROM rust:1.85.0-alpine3.21@sha256:bea885d2711087e67a9f7a7cd1a164976f4c35389478512af170730014d2452a AS build
+FROM rust:1.88.0-alpine3.21@sha256:54e937b1530d435dc83b94f5a61ef08365127f2fefbb3789712c5d6f55bbb58c AS build
 ARG TARGETARCH
-RUN apk add --no-cache build-base cmake git perl pkgconf python3 binutils && \
+RUN apk add --no-cache build-base cmake git linux-headers perl pkgconf protoc protobuf-dev python3 binutils && \
     rustup component add rustfmt
 WORKDIR /work
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true \
